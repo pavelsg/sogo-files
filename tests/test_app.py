@@ -755,6 +755,30 @@ def test_session_redirect_contract(setup, status, location, expected):
     assert not state['requests']
 
 
+@pytest.mark.parametrize(('value', 'enabled'), [(None, False), ('0', False), ('1', True)])
+def test_attachment_debug_notice_is_opt_in(setup, monkeypatch, value, enabled):
+    """Expose the notice setting only through authenticated status."""
+    _, _, config = setup
+    for key, setting in config.items():
+        monkeypatch.setenv(key, setting)
+    if value is None:
+        monkeypatch.delenv('ATTACHMENT_DEBUG_NOTICE', raising=False)
+    else:
+        monkeypatch.setenv('ATTACHMENT_DEBUG_NOTICE', value)
+
+    def sogo(request: httpx.Request) -> httpx.Response:
+        """Return a mailbox only for the authenticated fixture cookie."""
+        if request.headers['cookie'] == ALICE['Cookie']:
+            return httpx.Response(302, headers={'Location': '/SOGo/so/mailbox@one.test'})
+        return httpx.Response(200)
+
+    with TestClient(create_app(sogo_transport=httpx.MockTransport(sogo))) as client:
+        assert client.get('/status').status_code == 401
+        response = client.get('/status', headers=ALICE)
+        assert response.status_code == 200
+        assert response.json()['attachmentDebugNotice'] is enabled
+
+
 def test_configured_sogo_listener_preserves_public_origin(setup, monkeypatch):
     """Use the configured HTTPS listener and accept only public or relative redirects."""
     _, _, config = setup

@@ -46,7 +46,9 @@
     view_list: 'M3,14h4v-4H3V14z M3,19h4v-4H3V19z M3,9h4V5H3V9z M8,14h13v-4H8V14z M8,19h13v-4H8V19z M8,5v4h13V5H8z',
     view_module: 'M14.67,5v6.5H9.33V5H14.67z M15.67,11.5H21V5h-5.33V11.5z M14.67,19v-6.5H9.33V19H14.67z M15.67,12.5V19H21v-6.5H15.67z M8.33,12.5H3V19h5.33V12.5z M8.33,11.5V5H3v6.5H8.33z',
     more_vert: 'M12 8c1.1 0 2-.9 2-2s-.9-2-2-2-2 .9-2 2 .9 2 2 2zm0 2c-1.1 0-2 .9-2 2s.9 2 2 2 2-.9 2-2-.9-2-2-2zm0 6c-1.1 0-2 .9-2 2s.9 2 2 2 2-.9 2-2-.9-2-2-2z',
+    close: 'M19 6.41L17.59 5 12 10.59 6.41 5 5 6.41 10.59 12 5 17.59 6.41 19 12 13.41 17.59 19 19 17.59 13.41 12z',
     file_download: 'M19 9h-4V3H9v6H5l7 7 7-7zM5 18v2h14v-2H5z',
+    attach_file: 'M16.5 6v11.5c0 2.21-1.79 4-4 4s-4-1.79-4-4V5c0-1.38 1.12-2.5 2.5-2.5s2.5 1.12 2.5 2.5v10.5c0 .55-.45 1-1 1s-1-.45-1-1V6H10v9.5c0 1.38 1.12 2.5 2.5 2.5s2.5-1.12 2.5-2.5V5c0-2.21-1.79-4-4-4S7 2.79 7 5v12.5c0 3.04 2.46 5.5 5.5 5.5s5.5-2.46 5.5-5.5V6h-1.5z',
     link: 'M3.9 12c0-1.71 1.39-3.1 3.1-3.1h4V7H7c-2.76 0-5 2.24-5 5s2.24 5 5 5h4v-1.9H7c-1.71 0-3.1-1.39-3.1-3.1zM8 13h8v-2H8v2zm9-6h-4v1.9h4c1.71 0 3.1 1.39 3.1 3.1s-1.39 3.1-3.1 3.1h-4V17h4c2.76 0 5-2.24 5-5s-2.24-5-5-5z',
     person: 'M12 12c2.21 0 4-1.79 4-4s-1.79-4-4-4-4 1.79-4 4 1.79 4 4 4zm0 2c-2.67 0-8 1.34-8 4v2h16v-2c0-2.66-5.33-4-8-4z',
     history: 'M13 3c-4.97 0-9 4.03-9 9H1l3.89 3.89.07.14L9 12H6c0-3.87 3.13-7 7-7s7 3.13 7 7-3.13 7-7 7c-1.93 0-3.68-.79-4.94-2.06l-1.42 1.42C8.27 19.99 10.51 21 13 21c4.97 0 9-4.03 9-9s-4.03-9-9-9zm-1 5v5l4.28 2.54.72-1.21-3.5-2.08V8H12z',
@@ -151,9 +153,13 @@
     if (s.nativeSidebar) s.nativeSidebar.inert = s.nativeSidebarWasInert;
     if (s.trigger?.isConnected) s.trigger.focus();
   }
-  /** Align the Files workspace with the native top bar and desktop rail. */
+  /** Update the Files workspace or picker's styling from its resized host. */
   function layout(s) {
-    if (!valid(s) || s.input) return;
+    if (!valid(s)) return;
+    if (s.input) {
+      stylePickerFromComposer(s.root, s.root.parentElement);
+      return;
+    }
     // Settings extends its toolbar beneath the module row. Files replaces that lower area.
     const rowBottom = s.trigger.closest(NAV)?.getBoundingClientRect().bottom;
     if (rowBottom > 0) s.root.style.top = `${rowBottom}px`;
@@ -188,6 +194,36 @@
     }
   }
 
+  /** Copy visible values from native SOGo elements into the Files theme. */
+  function sampleTheme(root, tokens) {
+    for (const [source, property, token] of tokens) {
+      if (!source) continue;
+      const style = window.getComputedStyle(source)[property];
+      if (style && style !== 'transparent' && style !== 'rgba(0, 0, 0, 0)') {
+        root.style.setProperty(token, style);
+      }
+    }
+  }
+
+  /**
+   * Match the picker overlay to the surrounding composer dialog.
+   *
+   * @param {HTMLElement} root Attachment picker overlay.
+   * @param {HTMLElement} composer Native composer containing the picker.
+   */
+  function stylePickerFromComposer(root, composer) {
+    const toolbar = composer.querySelector(':scope > form > md-toolbar, :scope > md-toolbar');
+    const tools = toolbar?.querySelector(':scope > .md-toolbar-tools');
+    sampleTheme(root, [
+      [composer, 'backgroundColor', '--sf-bg'],
+      [composer, 'color', '--sf-fg'],
+      [toolbar, 'backgroundColor', '--sf-picker-toolbar-bg'],
+      [toolbar, 'color', '--sf-picker-toolbar-fg'],
+      [toolbar, 'minHeight', '--sf-picker-toolbar-height'],
+      [tools, 'paddingInlineStart', '--sf-picker-gutter']
+    ]);
+  }
+
   /** Read the active SOGo theme and user identity from its native sidebar. */
   function styleFromHost(s) {
     const native = document.querySelector('md-sidenav.md-sidenav-left');
@@ -198,7 +234,7 @@
     const name = toolbar?.querySelector('.sg-md-title');
     const email = toolbar?.querySelector('.md-caption');
     s.nativeSidebar = native;
-    const tokens = [
+    sampleTheme(s.root, [
       [toolbar, 'backgroundColor', '--sf-sidebar-header'],
       [toolbar, 'color', '--sf-sidebar-header-text'],
       [content, 'backgroundColor', '--sf-sidebar-background'],
@@ -213,14 +249,7 @@
       [email, 'lineHeight', '--sf-email-line-height'],
       [rightPane, 'backgroundColor', '--sf-bg'],
       [rightPane, 'color', '--sf-fg']
-    ];
-    for (const [source, property, token] of tokens) {
-      if (!source) continue;
-      const style = window.getComputedStyle(source)[property];
-      if (style && style !== 'transparent' && style !== 'rgba(0, 0, 0, 0)') {
-        s.root.style.setProperty(token, style);
-      }
-    }
+    ]);
 
     const displayName = name?.textContent.trim();
     const address = email?.textContent.trim();
@@ -245,11 +274,11 @@
     const root = el('section', undefined, 'sf-panel' + (input ? ' sf-picker' : ''));
     root.setAttribute('role', input ? 'dialog' : 'region');
     root.setAttribute('aria-label', input ? 'Attach from Nextcloud' : 'Nextcloud files');
-    const header = el('header', undefined, 'sf-header');
+    const header = el('header', undefined, input ? 'sf-header md-toolbar-tools' : 'sf-header');
     const title = el('h2', input ? 'Attach from Files' : 'Files');
     title.tabIndex = -1;
     const account = el('span', '', 'sf-account');
-    const closeButton = button('Close', close);
+    const closeButton = input ? iconButton('Close', 'close', close, 'sf-picker-close') : button('Close', close);
     const controls = el('div', undefined, 'sf-controls');
     const crumbs = el('nav', undefined, 'sf-crumbs');
     crumbs.setAttribute('aria-label', 'File path');
@@ -269,9 +298,11 @@
     s.layoutSwitch = createLayoutSwitch(s);
     if (input) {
       header.append(title, account, closeButton);
+      const toolbar = el('md-toolbar', undefined, 'sf-picker-toolbar');
+      toolbar.append(header);
       const locationBar = el('div', undefined, 'sf-picker-location');
       locationBar.append(crumbs, s.layoutSwitch);
-      root.append(header, controls, locationBar, status, shareBox, body);
+      root.append(toolbar, controls, locationBar, status, shareBox, body);
     } else {
       const surface = el('div', undefined, 'sf-surface');
       const drawer = iconButton('Browse file views', 'menu', () => setSidebarOpen(s, !s.drawerOpen), 'sf-drawer-button');
@@ -495,6 +526,7 @@
       if (!valid(s) || version !== s.seq) return;
       s.connected = st.connected;
       s.limit = st.attachmentMaxBytes;
+      s.attachmentDebugNotice = st.attachmentDebugNotice === true;
       s.account.textContent = st.connected ? `Connected as ${st.account}` : (s.input ? '' : 'Nextcloud');
       s.controls.replaceChildren();
       s.items = null;
@@ -646,8 +678,8 @@
     s.body.append(rows);
   }
 
-  function downloadLink(item, text='Download') {
-    const a = el('a', text, 'md-button sf-button');
+  function downloadLink(item) {
+    const a = el('a', 'Download', 'md-button sf-button');
     a.href = url('/download', item.path);
     a.download = item.name; a.rel = 'noreferrer';
     return a;
@@ -672,11 +704,44 @@
     browse(s, item.path, view, null);
   }
 
-  /** Create the immediate attachment action for a file in the composer. */
-  function attachmentButton(s, item) {
-    const attach = button('Attach', () => attachFile(s, item, attach), 'sf-primary');
-    if (item.size != null && item.size > s.limit) {
-      attach.disabled = true;
+  /** Check the known file size against the current picker's limit. */
+  function exceedsAttachmentLimit(s, item) {
+    return item.size != null && item.size > s.limit;
+  }
+
+  /**
+   * Bind a double-click shortcut while preserving the entry's buttons and links.
+   *
+   * @param {HTMLElement} entry Row or card that receives the gesture.
+   * @param {Function} action Action to run for a double-click on the entry.
+   */
+  function bindEntryDoubleClick(entry, action) {
+    entry.addEventListener('dblclick', event => {
+      if (!(event.target instanceof Element) || event.target.closest('button, a')) return;
+      event.preventDefault();
+      event.stopPropagation();
+      action();
+    });
+  }
+
+  /**
+   * Create the attachment action for a file in the composer.
+   *
+   * @param {Object} s Active picker state.
+   * @param {Object} item File to attach to the draft.
+   * @param {boolean} inMenu Whether this action belongs to a List row menu.
+   */
+  function attachmentButton(s, item, inMenu = false) {
+    const exceedsLimit = exceedsAttachmentLimit(s, item);
+    const attach = button('Attach', () => {
+      if (exceedsLimit || s.busy) return;
+      if (inMenu) closeRowMenu(s, true);
+      attachFile(s, item, attach);
+    }, inMenu ? '' : 'sf-primary');
+    if (exceedsLimit) {
+      // Menu items remain reachable with arrow keys so their disabled state can be announced.
+      if (inMenu) attach.setAttribute('aria-disabled', 'true');
+      else attach.disabled = true;
       attach.title = 'File exceeds attachment limit';
     }
     return attach;
@@ -732,9 +797,12 @@
     menu.setAttribute('role', 'menu');
     menu.setAttribute('aria-label', `Actions for ${item.name}`);
     const actions = secondaryActions(s, item);
+    const attach = s.input ? attachmentButton(s, item, true) : null;
+    if (attach) actions.push(attach);
     for (const control of actions) {
       const downloadsFile = control instanceof HTMLAnchorElement;
-      control.prepend(materialIcon(downloadsFile ? 'file_download' : 'link'));
+      const icon = downloadsFile ? 'file_download' : attach === control ? 'attach_file' : 'link';
+      control.prepend(materialIcon(icon));
       control.setAttribute('role', 'menuitem');
       control.tabIndex = -1;
       control.addEventListener('click', () => {
@@ -743,7 +811,7 @@
           setTimeout(() => {
             if (s.rowMenu?.menu === menu) closeRowMenu(s, true);
           }, 0);
-        } else {
+        } else if (control !== attach) {
           closeRowMenu(s);
           s.shareBox.querySelector('input')?.focus();
         }
@@ -815,10 +883,15 @@
       const icon = el('span', dir ? 'folder' : 'insert_drive_file', 'material-icons sf-icon');
       icon.setAttribute('aria-hidden', 'true');
       name.append(icon);
-      if (dir) name.append(button(item.name, () => openFolder(s, item), 'sf-name'));
-      else name.append(el('span', item.name, 'sf-filename'));
+      if (dir) {
+        const open = () => openFolder(s, item);
+        name.append(button(item.name, open, 'sf-name'));
+        bindEntryDoubleClick(row, open);
+      } else {
+        name.append(el('span', item.name, 'sf-filename'));
+        if (s.input) bindEntryDoubleClick(row, () => attachFile(s, item));
+      }
       const actions = el('td', undefined, 'sf-actions');
-      if (s.input && !dir) actions.append(attachmentButton(s, item));
       if (!s.input || !dir) actions.append(rowMenuButton(s, item));
       row.append(name, el('td', size(item.size)), el('td', humanDate(item.modified)), actions);
       rows.append(row);
@@ -880,9 +953,22 @@
       const details = [size(item.size), humanDate(item.modified)].filter(Boolean);
       if (details.length) card.append(el('p', details.join(' · '), 'sf-gallery-details'));
       const actions = el('div', undefined, 'sf-gallery-actions');
-      actions.append(...secondaryActions(s, item));
-      if (s.input && item.type !== 'directory') actions.append(attachmentButton(s, item));
+      for (const control of secondaryActions(s, item)) {
+        const label = control.textContent;
+        const icon = control instanceof HTMLAnchorElement ? 'file_download' : 'link';
+        control.setAttribute('aria-label', label);
+        control.title = label;
+        control.classList.add('sf-icon-button');
+        control.replaceChildren(materialIcon(icon));
+        actions.append(control);
+      }
       if (actions.hasChildNodes()) card.append(actions);
+      if (s.input && item.type !== 'directory') {
+        const footer = el('div', undefined, 'sf-gallery-attachment');
+        footer.append(attachmentButton(s, item));
+        card.append(footer);
+        bindEntryDoubleClick(card, () => attachFile(s, item));
+      }
       gallery.append(card);
     }
     return gallery;
@@ -954,9 +1040,19 @@
     }
   }
 
-  /** Fetch a file and deliver it only while the original draft is open. */
+  /**
+   * Fetch a file and deliver it only while the original draft is open.
+   *
+   * @param {Object} s Active picker state.
+   * @param {Object} item File to attach.
+   * @param {HTMLButtonElement} [trigger] Attachment button to disable while fetching.
+   */
   async function attachFile(s, item, trigger) {
     if (!valid(s) || s.busy) return;
+    if (exceedsAttachmentLimit(s, item)) {
+      tell(s, 'File exceeds attachment limit.', true);
+      return;
+    }
     const input = s.input;
     const editor = s.root.parentElement;
     if (!input?.isConnected || !input.matches(INPUT) || input.closest('#mailEditor') !== editor) {
@@ -964,7 +1060,8 @@
       return;
     }
     if (typeof DataTransfer !== 'function' || typeof File !== 'function') { tell(s, 'Browser cannot inject attachments. Download the file and attach it normally.', true); return; }
-    s.busy = true; trigger.disabled = true;
+    s.busy = true;
+    if (trigger) trigger.disabled = true;
     tell(s, `Downloading ${item.name} for this draft…`);
     try {
       const res = await fetch(url('/attachment', item.path), {credentials:'same-origin', cache:'no-store', redirect:'error', headers:{'X-SOGo-Files':'1'}});
@@ -976,7 +1073,7 @@
       handOffAttachment(editor, input, new File([blob], item.name, {type:'application/octet-stream'}));
       close();
       // Do not infer success from dispatchEvent. SOGo owns upload, progress and errors.
-      if (editor.isConnected) {
+      if (s.attachmentDebugNotice && editor.isConnected) {
         const note = el('p', 'File handed to SOGo. Verify it appears in the attachment list and finishes uploading before sending.', 'sf-attachment-note');
         note.setAttribute('role', 'status');
         editor.querySelector('.sf-attachment-note')?.remove();
@@ -984,7 +1081,10 @@
         setTimeout(() => note.remove(), 15000);
       }
     } catch (e) { tell(s, `${e.message} You can still download and attach manually.`, true); }
-    finally { s.busy = false; trigger.disabled = false; }
+    finally {
+      s.busy = false;
+      if (trigger) trigger.disabled = false;
+    }
   }
   /** Add the Files toolbar button and composer action to rendered SOGo views. */
   function inject() {

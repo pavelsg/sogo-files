@@ -13,8 +13,9 @@ Use **Gallery view** in the Files tab or attachment picker to browse the current
 folder as cards. Gallery shows thumbnails when Nextcloud can generate them, and
 uses file and folder icons for other entries. **List view** returns to the table
 in the same folder. In List view, use the three-dot menu beside an entry to
-download it or create a sharing link. **Attach** is available directly in the
-attachment picker.
+download it or create a sharing link. In the attachment picker, choose **Attach**
+from the List menu or directly from a Gallery card. You can also double-click
+a file in either view to attach it to the draft.
 
 ## Authentication and account linking
 
@@ -173,6 +174,10 @@ from both inline and popup compose. Leave enough room below SOGo and SMTP
 message limits for MIME encoding when setting `ATTACHMENT_MAX_BYTES`. The bridge
 limits concurrent attachment buffers based on this setting and returns HTTP
 503 when capacity is busy. Ordinary downloads stream separately.
+
+Set `ATTACHMENT_DEBUG_NOTICE=1` in the bridge's service environment and
+restart the bridge to show a temporary notice after Files hands an attachment
+to SOGo. The notice defaults to off.
 
 On disconnect, the bridge clears the local binding and attempts to revoke the Nextcloud app password. If Nextcloud cannot confirm revocation, the Files tab points the user to Nextcloud security settings. Public shares have their own lifecycle and can be managed in Nextcloud.
 

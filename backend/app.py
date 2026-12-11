@@ -549,6 +549,7 @@ def create_app(
     limit = int(cfg.get('ATTACHMENT_MAX_BYTES', 15 * 1024 * 1024))
     if not 0 < limit <= 100 * 1024 * 1024:
         raise ValueError('Attachment limit must be between 1 byte and 100 MiB')
+    attachment_debug_notice = cfg.get('ATTACHMENT_DEBUG_NOTICE') == '1'
 
     @asynccontextmanager
     async def lifespan(_app):
@@ -656,8 +657,14 @@ def create_app(
 
     @app.get('/status')
     def status(user: str = Depends(identity)):
+        """Return the account connection and attachment settings for this mailbox."""
         cred = store.get(user)
-        return {'connected': bool(cred), 'account': cred.uid if cred else None, 'attachmentMaxBytes': limit}
+        return {
+            'connected': bool(cred),
+            'account': cred.uid if cred else None,
+            'attachmentMaxBytes': limit,
+            'attachmentDebugNotice': attachment_debug_notice,
+        }
 
     @app.post('/connect')
     def connect(session_info: tuple[str, bytes] = Depends(session)):

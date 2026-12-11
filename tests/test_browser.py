@@ -160,7 +160,8 @@ def test_browser_workflow(share_failure: str):
         playwright.expect(picker).to_be_visible()
         playwright.expect(picker.get_by_role('navigation', name='Files views')).to_have_count(0)
         page.get_by_role('button', name='Documents', exact=True).click()
-        page.get_by_role('button',name='Attach',exact=True).click()
+        picker.get_by_role('button', name='More actions for hello & world.txt').click()
+        picker.get_by_role('menuitem', name='Attach', exact=True).click()
         playwright.expect(page.locator('#attached')).to_have_text('hello & world.txt:7')
         assert page.locator('.sf-picker').count() == 0
         assert not errors, errors
@@ -294,11 +295,22 @@ def test_files_list_overflow_supports_keyboard_and_outside_dismissal(sidebar_pag
     playwright.expect(folder_actions.get_by_role('menuitem')).to_have_text(['Share link'])
 
 
-def test_picker_list_uses_overflow_for_download_and_keeps_attach_direct(sidebar_page):
-    """Keep the original file attachable without opening the picker row menu."""
+@pytest.mark.parametrize('over_limit', [False, True], ids=['attachable', 'over-limit'])
+def test_picker_list_places_download_and_attach_in_overflow(sidebar_page, over_limit):
+    """Keep both actions in the row menu and enforce the attachment limit."""
     page, _ = sidebar_page
-    page.route(BASE + '/SOGo/files-api/attachment?*',
-               lambda route: route.fulfill(body=b'example', content_type='application/octet-stream'))
+    attachment_requests = []
+
+    def serve_attachment(route: 'playwright.Route') -> None:
+        """Record attachment attempts and return the original file bytes."""
+        attachment_requests.append(parse_qs(urlsplit(route.request.url).query)['path'][0])
+        route.fulfill(body=b'example', content_type='application/octet-stream')
+
+    page.route(BASE + '/SOGo/files-api/attachment?*', serve_attachment)
+    if over_limit:
+        page.route(BASE + '/SOGo/files-api/status', lambda route: route.fulfill(
+            json={'connected': True, 'account': 'alice', 'attachmentMaxBytes': 4}
+        ))
     page.goto(BASE + '/Mail')
     draft = page.locator('#mailEditor')
     draft.evaluate("(draft) => draft.style.display = 'block'")
@@ -306,24 +318,138 @@ def test_picker_list_uses_overflow_for_download_and_keeps_attach_direct(sidebar_
     picker = draft.get_by_role('dialog', name='Attach from Nextcloud')
     table = picker.get_by_role('table')
     row = table.get_by_role('row').filter(has_text='root.txt')
-    attach = row.get_by_role('button', name='Attach', exact=True)
     more = row.get_by_role('button', name='More actions for root.txt')
     actions = picker.get_by_role('menu', name='Actions for root.txt')
 
-    playwright.expect(attach).to_be_visible()
+    playwright.expect(row.get_by_role('button', name='Attach', exact=True)).to_have_count(0)
     playwright.expect(row.get_by_role('link', name='Download')).to_have_count(0)
     playwright.expect(table.get_by_role('button', name='More actions for Documents')).to_have_count(0)
     more.click()
-    playwright.expect(actions.get_by_role('menuitem')).to_have_text(['Download'])
+    playwright.expect(actions.get_by_role('menuitem')).to_have_text(['Download', 'Attach'])
     download = actions.get_by_role('menuitem', name='Download')
+    attach = actions.get_by_role('menuitem', name='Attach')
     assert parse_qs(urlsplit(download.get_attribute('href')).query)['path'] == ['/root.txt']
-    page.keyboard.press('Escape')
-    playwright.expect(actions).to_be_hidden()
+    playwright.expect(download).to_be_focused()
+    page.keyboard.press('ArrowDown')
+    playwright.expect(attach).to_be_focused()
+    page.keyboard.press('Enter')
+
+    if over_limit:
+        playwright.expect(attach).to_be_disabled()
+        playwright.expect(actions).to_be_visible()
+        page.keyboard.press('Escape')
+        row.get_by_text('root.txt', exact=True).dblclick()
+        playwright.expect(picker.get_by_role('status')).to_have_text('File exceeds attachment limit.')
+        playwright.expect(draft.locator('#attached > div')).to_have_count(0)
+        assert not attachment_requests
+        return
+    playwright.expect(picker).to_have_count(0)
+    playwright.expect(draft.locator('#attached > div')).to_have_text('root.txt:7')
+    assert attachment_requests == ['/root.txt']
+
+
+def test_attachment_picker_matches_native_composer_theme(sidebar_page):
+    """Use the host toolbar, surface, and border radius for the picker."""
+    page, _ = sidebar_page
+    page.goto(BASE + '/Mail')
+    draft = page.locator('#mailEditor')
+    draft.evaluate("""draft => {
+      draft.style.display = 'block';
+      draft.style.backgroundColor = 'rgb(246, 245, 242)';
+      draft.style.color = 'rgb(31, 32, 33)';
+      draft.style.borderRadius = '6px';
+      const toolbar = document.createElement('md-toolbar');
+      toolbar.style.backgroundColor = 'rgb(54, 95, 106)';
+      toolbar.style.color = 'rgb(248, 249, 250)';
+      toolbar.style.minHeight = '56px';
+      draft.prepend(toolbar);
+    }""")
+    trigger = draft.get_by_role('button', name='Attach from Files')
+    trigger.click()
+    picker = draft.get_by_role('dialog', name='Attach from Nextcloud')
+    header = picker.locator('md-toolbar')
+    playwright.expect(header).to_have_css('background-color', 'rgb(54, 95, 106)')
+    playwright.expect(header).to_have_css('color', 'rgb(248, 249, 250)')
+    playwright.expect(header).to_have_css('min-height', '56px')
+    playwright.expect(picker).to_have_css('background-color', 'rgb(246, 245, 242)')
+    playwright.expect(picker).to_have_css('color', 'rgb(31, 32, 33)')
+    playwright.expect(picker).to_have_css('border-radius', '6px')
+    close = picker.get_by_role('button', name='Close', exact=True)
+    playwright.expect(close).to_be_focused()
+    playwright.expect(close.locator('svg')).to_be_visible()
+    playwright.expect(close).to_have_text('')
+    close.click()
+    playwright.expect(picker).to_have_count(0)
+    playwright.expect(trigger).to_be_focused()
+
+
+@pytest.mark.parametrize('picker', [False, True], ids=['files', 'picker'])
+def test_list_double_click_opens_folder_row(sidebar_page, picker):
+    """Open the folder from a non-interactive cell in its List row."""
+    page, queries = sidebar_page
+    page.goto(BASE + '/Mail')
+    if picker:
+        page.locator('#mailEditor').evaluate("(draft) => draft.style.display = 'block'")
+        page.get_by_role('button', name='Attach from Files').click()
+        workspace = page.get_by_role('dialog', name='Attach from Nextcloud')
+    else:
+        page.get_by_role('button', name='Files', exact=True).click()
+        workspace = page.get_by_role('region', name='Nextcloud files')
+
+    table = workspace.get_by_role('table')
+    folder_row = table.get_by_role('row').filter(has_text='Documents')
+    modified_cell = folder_row.get_by_role('cell').nth(2)
+    modified_cell.click()
+    playwright.expect(folder_row).to_be_visible()
+    modified_cell.dblclick()
+
+    playwright.expect(table.get_by_text('notes.txt', exact=True)).to_be_visible()
+    assert queries == [(None, '/', None), (None, '/Documents', None)]
+
+
+@pytest.mark.parametrize(('gallery', 'debug_notice'), [
+    pytest.param(False, None, id='list-default'),
+    pytest.param(True, False, id='gallery-debug-off'),
+    pytest.param(False, True, id='list-debug-on'),
+])
+def test_picker_double_click_attaches_file(sidebar_page, gallery, debug_notice):
+    """Attach the original file and show the handoff notice only when enabled."""
+    page, _ = sidebar_page
+    requested_paths = []
+
+    def serve_attachment(route: 'playwright.Route') -> None:
+        """Record the selected file and return its original bytes."""
+        requested_paths.append(parse_qs(urlsplit(route.request.url).query)['path'][0])
+        route.fulfill(body=b'example', content_type='application/octet-stream')
+
+    page.route(BASE + '/SOGo/files-api/attachment?*', serve_attachment)
+    if debug_notice is not None:
+        page.route(BASE + '/SOGo/files-api/status', lambda route: route.fulfill(json={
+            'connected': True, 'account': 'alice', 'attachmentMaxBytes': 1024,
+            'attachmentDebugNotice': debug_notice,
+        }))
+    page.goto(BASE + '/Mail')
+    draft = page.locator('#mailEditor')
+    draft.evaluate("(draft) => draft.style.display = 'block'")
+    draft.get_by_role('button', name='Attach from Files').click()
+    picker = draft.get_by_role('dialog', name='Attach from Nextcloud')
+    if gallery:
+        picker.get_by_role('button', name='Gallery view').click()
+
+    file_name = picker.get_by_text('root.txt', exact=True)
+    file_name.click()
     playwright.expect(picker).to_be_visible()
-    attach.click()
+    assert not requested_paths
+    file_name.dblclick()
 
     playwright.expect(picker).to_have_count(0)
     playwright.expect(draft.locator('#attached > div')).to_have_text('root.txt:7')
+    notice = draft.get_by_text('File handed to SOGo.', exact=False)
+    if debug_notice:
+        playwright.expect(notice).to_be_visible()
+    else:
+        playwright.expect(notice).to_have_count(0)
+    assert requested_paths == ['/root.txt']
 
 
 def test_files_gallery_switch_renders_thumbnails_without_reloading_the_folder(sidebar_page):
@@ -385,12 +511,32 @@ def test_files_gallery_switch_renders_thumbnails_without_reloading_the_folder(si
     assert sorted(requested_thumbnails) == [pdf_path, photo_path]
     for card, path in ((photo, photo_path), (pdf, pdf_path)):
         download = card.get_by_role('link', name='Download')
-        playwright.expect(download).to_be_visible()
+        share = card.get_by_role('button', name='Share link')
+        actions = card.locator('.sf-gallery-actions')
+        for control in (download, share):
+            playwright.expect(control).to_have_text('')
+            playwright.expect(control.locator('svg')).to_have_attribute('aria-hidden', 'true')
         assert parse_qs(urlsplit(download.get_attribute('href')).query)['path'] == [path]
-        playwright.expect(card.get_by_role('button', name='Share link')).to_be_visible()
+        gallery_view.hover()
+        playwright.expect(actions).to_have_css('opacity', '0')
+        card.hover()
+        playwright.expect(actions).to_have_css('opacity', '1')
+        art_box = card.locator('.sf-gallery-art').bounding_box()
+        download_box, share_box = download.bounding_box(), share.bounding_box()
+        assert (download_box['x'] + share_box['x'] + share_box['width']) / 2 == pytest.approx(
+            art_box['x'] + art_box['width'] / 2, abs=1
+        )
+        assert download_box['y'] + download_box['height'] / 2 == pytest.approx(
+            art_box['y'] + art_box['height'] / 2, abs=1
+        )
+        gallery_view.hover()
+        download.focus()
+        playwright.expect(actions).to_have_css('opacity', '1')
+        gallery_view.focus()
     assert queries == [(None, '/', None), (None, '/Documents', None)]
 
-    gallery.get_by_role('button', name='Archive', exact=True).click()
+    archive = gallery.get_by_role('button', name='Archive', exact=True)
+    archive.get_by_text('Archive', exact=True).click()
     playwright.expect(gallery.get_by_text('old.txt', exact=True)).to_be_visible()
     playwright.expect(gallery_view).to_have_attribute('aria-pressed', 'true')
     list_view.click()

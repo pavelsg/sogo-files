@@ -1,4 +1,4 @@
-/* Scoped to Files. The workspace samples the native SOGo colors at runtime. */
+/* Scoped to Files. The workspace and picker sample the native SOGo theme. */
 .sf-panel {
   --sf-bg: #f7f7f7;
   --sf-fg: #212121;
@@ -24,14 +24,19 @@
 
 .sf-panel.sf-picker {
   --sf-bg: #fff;
-  --sf-fg: #263238;
-  --sf-accent: #455a64;
-  --sf-border: #dfe4e7;
-  --sf-muted: #52646d;
+  --sf-fg: #212121;
+  --sf-picker-toolbar-bg: #4d8080;
+  --sf-picker-toolbar-fg: #fff;
+  --sf-picker-toolbar-height: 64px;
+  --sf-picker-gutter: 16px;
+  --sf-accent: var(--sf-picker-toolbar-bg);
+  --sf-accent-text: var(--sf-picker-toolbar-fg);
+  --sf-border: color-mix(in srgb, var(--sf-fg) 15%, var(--sf-bg));
+  --sf-muted: color-mix(in srgb, var(--sf-fg) 72%, var(--sf-bg));
   position: absolute;
   inset: 0;
   z-index: 10;
-  box-shadow: 0 2px 8px #0003;
+  border-radius: inherit;
 }
 
 #mailEditor { position: relative; }
@@ -57,6 +62,40 @@
 
 .sf-header h2 { font-size: 20px; font-weight: 500; margin: 0; }
 .sf-account { margin-left: auto; overflow-wrap: anywhere; color: var(--sf-muted); }
+.sf-picker .sf-picker-toolbar {
+  flex: none;
+  min-height: var(--sf-picker-toolbar-height);
+  background-color: var(--sf-picker-toolbar-bg);
+  color: var(--sf-picker-toolbar-fg);
+}
+
+.sf-picker-toolbar > .sf-header {
+  min-height: inherit;
+  height: auto;
+  max-height: none;
+  flex-wrap: nowrap;
+  padding: 0 8px 0 var(--sf-picker-gutter);
+  border-bottom: 0;
+}
+
+.sf-picker-toolbar h2 { color: inherit; }
+.sf-picker-toolbar .sf-account {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  color: inherit;
+  font-size: 14px;
+  text-align: end;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sf-panel .sf-picker-close { flex: none; width: 40px; height: 40px; border-radius: 50%; }
+.sf-panel .sf-picker-close:hover { background: color-mix(in srgb, currentColor 14%, transparent); }
+.sf-picker > :is(.sf-controls, .sf-picker-location, .sf-status, .sf-body) {
+  padding-inline: var(--sf-picker-gutter);
+}
+
 .sf-surface .sf-header { min-height: 64px; flex-wrap: nowrap; padding: 0 16px; }
 .sf-surface .sf-crumbs, .sf-surface .sf-controls, .sf-picker-location .sf-crumbs { padding: 0; border-bottom: 0; }
 .sf-picker-location { flex-wrap: nowrap; padding-block: 4px; }
@@ -93,8 +132,9 @@
 }
 
 .sf-panel .sf-button:hover { background: #8080801c; }
-.sf-panel .sf-primary { background: var(--sf-accent); color: #fff; }
+.sf-panel .sf-primary { background: var(--sf-accent); color: var(--sf-accent-text, #fff); }
 .sf-panel .sf-primary:hover { background: #546e7a; }
+.sf-panel.sf-picker .sf-primary:hover { background: color-mix(in srgb, var(--sf-accent) 87%, var(--sf-fg)); }
 .sf-panel .sf-button:disabled { opacity: .45; cursor: default; }
 .sf-panel .sf-button:focus-visible, .sf-panel input:focus-visible, .sf-panel .sf-preferences:focus-visible {
   outline: 2px solid currentColor;
@@ -120,7 +160,7 @@
 }
 
 .sf-layout-switch .sf-button[aria-pressed="true"] {
-  color: #fff;
+  color: var(--sf-accent-text, #fff);
   background: var(--sf-accent);
 }
 
@@ -268,7 +308,6 @@
 .sf-filename { overflow-wrap: anywhere; }
 .sf-table th:last-child, .sf-table .sf-actions { text-align: right; }
 .sf-table .sf-actions { white-space: nowrap; }
-.sf-panel .sf-actions > .sf-button + .sf-button { margin-inline-start: 4px; }
 
 .sf-row-menu {
   position: absolute;
@@ -294,6 +333,7 @@
 }
 
 .sf-row-menu .sf-material-icon { width: 18px; height: 18px; color: var(--sf-muted); }
+.sf-panel .sf-row-menu [aria-disabled="true"] { opacity: .5; cursor: default; }
 
 .sf-gallery {
   display: grid;
@@ -305,6 +345,8 @@
 }
 
 .sf-gallery-card {
+  --sf-gallery-thumbnail-ratio: 3 / 2;
+  position: relative;
   display: flex;
   flex-direction: column;
   min-width: 0;
@@ -318,7 +360,7 @@
 .sf-gallery-art {
   position: relative;
   display: grid;
-  aspect-ratio: 3 / 2;
+  aspect-ratio: var(--sf-gallery-thumbnail-ratio);
   place-items: center;
   border-bottom: 1px solid var(--sf-border);
   color: var(--sf-muted);
@@ -344,19 +386,48 @@
   text-align: start;
 }
 
+.sf-panel .sf-gallery-folder:hover { background: transparent; }
 .sf-panel .sf-gallery-folder:focus-visible { outline-offset: -3px; }
 .sf-gallery-name { display: block; padding: 10px 12px 0; font-weight: 500; overflow-wrap: anywhere; }
 .sf-gallery-details { margin: 4px 12px 0; font-size: 13px; color: var(--sf-muted); }
 .sf-gallery-actions {
+  position: absolute;
+  inset-inline: 0;
+  inset-block-start: 0;
+  z-index: 1;
   display: flex;
-  flex-wrap: wrap;
   align-items: center;
-  gap: 2px;
-  margin-top: auto;
-  padding: 4px 4px 5px;
+  justify-content: center;
+  gap: 8px;
+  aspect-ratio: var(--sf-gallery-thumbnail-ratio);
+  pointer-events: none;
+  transition: opacity 120ms ease;
 }
 
-.sf-gallery-actions .sf-button { font-size: 14px; padding: 8px; }
+.sf-panel .sf-gallery-actions .sf-icon-button {
+  width: 40px;
+  height: 40px;
+  border-radius: 50%;
+  background: rgb(0 0 0 / 62%);
+  color: #fff;
+  pointer-events: auto;
+}
+
+.sf-panel .sf-gallery-actions .sf-icon-button:hover,
+.sf-panel .sf-gallery-actions .sf-icon-button:focus-visible { background: rgb(0 0 0 / 80%); }
+.sf-gallery-actions .sf-material-icon { width: 20px; height: 20px; }
+.sf-gallery-attachment { margin-top: auto; padding: 4px 4px 5px; }
+.sf-gallery-attachment .sf-button { font-size: 14px; padding: 8px; }
+
+@media (hover: hover) and (pointer: fine) {
+  .sf-gallery-card:not(:hover):not(:focus-within) > .sf-gallery-actions { opacity: 0; }
+  .sf-gallery-card:not(:hover):not(:focus-within) > .sf-gallery-actions .sf-icon-button { pointer-events: none; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .sf-gallery-actions { transition: none; }
+}
+
 .sf-muted { color: var(--sf-muted); padding: 8px; }
 .sf-share { padding: 12px 20px; background: #eceff1; max-height: 40%; overflow: auto; }
 .sf-share label { display: inline-flex; align-items: center; margin: 4px 12px 4px 0; gap: 6px; flex-wrap: wrap; }
