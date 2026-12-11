@@ -1,0 +1,32 @@
+[Unit]
+Description=SOGo Files bridge
+After=network-online.target sogo.service
+Wants=network-online.target
+StartLimitIntervalSec=60
+StartLimitBurst=5
+
+[Service]
+Type=simple
+User=sogo-files
+Group=sogo-files-proxy
+EnvironmentFile=/etc/sogo-files/service.env
+RuntimeDirectory=sogo-files
+RuntimeDirectoryMode=0750
+UMask=0077
+ExecStart=/opt/sogo-files/current/.venv/bin/uvicorn backend.app:create_app --factory --app-dir /opt/sogo-files/current --uds /run/sogo-files/api.sock --workers 1 --no-access-log --no-proxy-headers
+Restart=on-failure
+RestartSec=3
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+NoNewPrivileges=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+CapabilityBoundingSet=
+SocketBindDeny=any
+CPUQuota=100%
+MemoryMax=512M
+TasksMax=64
+
+[Install]
+WantedBy=multi-user.target

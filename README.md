@@ -1,0 +1,106 @@
+# SOGo Files integration
+
+Adds a Files tab to SOGo 5.12.4 and an **Attach from Files** action in the composer. Users connect an account on the existing Nextcloud server with Login Flow v2, browse files and directories with breadcrumbs, download files, create sharing links, and attach files to messages. Nextcloud enforces its file permissions and sharing policy. SOGo uploads attachments to the selected draft and sends mail through its existing transport.
+
+## Authentication and account linking
+
+The browser calls `/SOGo/files-api/` on the SOGo origin. The native `0xHIGHFLYxSOGo` cookie is scoped to `/SOGo/`. On each Files API request the bridge sends only this cookie to the fixed local endpoint `http://127.0.0.1:20000/SOGo/so/` and sets the WebObjects origin from `PUBLIC_ORIGIN`. It accepts a 302 from that endpoint only when the redirect points to a single full mailbox under `/SOGo/so/` on the expected origin. The bridge never follows that redirect. The anonymous sign-in page does not authorize the API.
+
+The packaged SOGo 5.12.4-1.2 fixture reproduced the mailbox redirect for two native SQL logins with the same local part and different domains. A signed-out request returned the login page, and the exact pre-logout cookie stopped authorizing requests after native logout. Separate sessions for the same mailbox received distinct cookies. The adapter depends on these web UI semantics. Re-run the packaged probe when upgrading SOGo. SOGo remains responsible for session expiry and invalidation. The fixture invalidated cookies with the packaged `sogo-tool expire-sessions` action. A one-minute `SOGoSessionTimeout` setting by itself still accepted the idle cookie after 70 seconds, and the packaged cleanup cron entry ships commented. Verify that native SOGo session cleanup is scheduled before enabling the bridge.
+
+**Deployment assumptions**
+
+- The bridge runs beside the native SOGo process, which listens only on loopback. SOGo uses native web login with full mailbox addresses and leaves URL username encryption disabled. A custom authentication or URL format requires a new compatibility check.
+- Each primary SOGo mailbox owns one Nextcloud connection. Compose identities and auxiliary IMAP accounts have no effect on that connection. Each user can authorize any Nextcloud account they control on the configured server. SOGo mailbox, Nextcloud login name, and Nextcloud internal user ID can all differ. WebDAV uses the internal ID. The Files tab shows that ID.
+- The bridge runs one worker. Pending Login Flow v2 tokens are held in memory and scoped to the SOGo session that started the flow. A restart cancels pending flows. The dedicated MySQL database retains established links.
+- A full mailbox address is the storage owner. Before reassigning an address, revoke the predecessor's Nextcloud grant and remove the saved row while the mailbox is inaccessible. Prefer using **Disconnect** before deprovisioning. If that is unavailable, an authorized database operator can delete the row whose `owner` is the full SOGo mailbox from the `sogo_files_accounts` table in the configured MySQL database and revoke the grant in Nextcloud separately. Apply this same check before reopening access after a database restore that predates deprovisioning.
+
+## Native deployment
+
+Install the bridge on the same host as SOGo. It needs access to SOGo on
+loopback, the configured MySQL or MariaDB server, and an HTTPS Nextcloud
+installation with Login Flow v2.
+
+1. Provision a dedicated database and service login. Scope the login to the
+   bridge's source address and its database. The bridge creates the
+   `sogo_files_accounts` table on startup, so the login needs schema creation
+   and read/write access within that database.
+2. Stage a release at `/opt/sogo-files/current` and install
+   [the dependencies](requirements.txt) into `.venv` there. Create the
+   `sogo-files` system user and `sogo-files-proxy` group, or adapt the example
+   unit to your service identities. Ensure the Nginx worker can traverse the
+   socket directory by granting it membership in the proxy group. Restrict
+   that group to the bridge and trusted proxy processes.
+3. Copy [the environment example](.env.example) to
+   `/etc/sogo-files/service.env` and set ownership to `root:root` and mode
+   `0600`. Set `NEXTCLOUD_URL` to the canonical Nextcloud HTTPS base URL,
+   including any base path. Set `PUBLIC_ORIGIN` to the browser-facing SOGo
+   HTTPS origin, without a path. Set `MYSQL_DSN` and generate a separate
+   `CREDENTIAL_KEY` as described below.
+4. Install [the systemd unit](deploy/sogo-files.service.example) as
+   `/etc/systemd/system/sogo-files.service`, then reload systemd and start the
+   service. The example runs one worker on `/run/sogo-files/api.sock`.
+5. Add [the Nginx location](deploy/nginx-files.conf.example) to the server
+   block that handles the public SOGo origin. It forwards the SOGo cookie and
+   strips the API prefix for the bridge. Check the configuration with
+   `nginx -t` before reloading. Restart Nginx if you changed its worker's group
+   membership.
+6. Run [the frontend installer](deploy/install-frontend.sh) with permission
+   to write SOGo's resource directory. It defaults to
+   `/usr/share/GNUstep/SOGo/WebServerResources` and accepts a different
+   directory as its first argument. Merge [the script setting](deploy/sogo.conf.example)
+   into the current SOGo configuration and restart SOGo. Serve `files.css`
+   alongside `files.js`. If you version the asset path for caching, update the
+   script path in SOGo to match.
+
+`MYSQL_DSN` is a `mysql://` URI with a percent-encoded password and an explicit
+port. Use `?tls=verify-identity` for server verification, with an optional
+`&ca=/absolute/path.pem` for a private CA. Use `?tls=disabled` only for an
+explicitly trusted local or private transport. Generate the Fernet key from
+the release's virtual environment:
+
+```sh
+/opt/sogo-files/current/.venv/bin/python -c 'from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())'
+```
+
+With a disposable setup, verify that an anonymous request to
+`/SOGo/files-api/status` returns HTTP 401. Sign in to two SOGo mailboxes and
+link independently named Nextcloud accounts. Verify file and directory
+browsing, breadcrumbs, downloaded bytes, and creation and revocation of a
+sharing link. Compare a received MIME attachment with the original file
+from both inline and popup compose. Leave enough room below SOGo and SMTP
+message limits for MIME encoding when setting `ATTACHMENT_MAX_BYTES`.
+
+On disconnect, the bridge clears the local binding and attempts to revoke the Nextcloud app password. If Nextcloud cannot confirm revocation, the Files tab points the user to Nextcloud security settings. Public shares have their own lifecycle and can be managed in Nextcloud.
+
+## Backup and recovery
+
+Schedule a logical backup of the bridge database with your MySQL or MariaDB
+backup tooling. Back up the Fernet key separately from the database, and
+protect both backups. Restore the database and its dedicated login to an
+isolated server and verify that the bridge can decrypt an authorized test
+binding with the recovered key. Reconcile departed and reassigned mailbox
+owners before exposing restored data to users. Revoking a grant in Nextcloud
+also invalidates any copy of that grant held in a backup.
+
+## Local verification
+
+Install the application dependencies and pytest into a virtual environment. Ordinary tests use mocked upstreams. Use an empty disposable MySQL database for the optional persistence and API checks.
+
+```sh
+docker compose up -d --wait mariadb
+SOGO_FILES_TEST_MYSQL_DSN='mysql://sogo_files:local-fixture-only@127.0.0.1:53306/sogo_files?tls=disabled' \
+  python -m pytest -q
+docker compose down
+node --check frontend/files.js
+```
+
+The packaged [SOGo fixture](tests/packaged_sogo/README.md) runs independently of MySQL. The optional browser fixture uses Playwright and a mock SOGo composer. Run it with `RUN_BROWSER_TESTS=1` and `CHROMIUM_PATH` pointing to Chromium. Its attachment assertion proves the browser handed off the file to the input. Verify the real Angular upload and received MIME contents separately. The Dockerfile builds a development image. Any container running the bridge must share SOGo's network namespace to reach its loopback listener.
+
+## Upstream references
+
+- [SOGo 5.12.4 root action](https://github.com/Alinto/sogo/blob/SOGo-5.12.4/UI/MainUI/SOGoRootPage.m#L704-L727)
+- [SOGo custom JavaScript and content policy](https://www.sogo.nu/files/docs/SOGoInstallationGuide.html)
+- [Nextcloud Login Flow v2 and app password revocation](https://docs.nextcloud.com/server/stable/developer_manual/client_apis/LoginFlow/index.html)
+- [Nextcloud WebDAV](https://docs.nextcloud.com/server/stable/developer_manual/client_apis/WebDAV/basic.html)
+- [Nextcloud OCS Share API](https://docs.nextcloud.com/server/stable/developer_manual/client_apis/OCS/ocs-share-api.html)

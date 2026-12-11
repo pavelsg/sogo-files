@@ -1,0 +1,2 @@
+// Merge with existing configuration (do not duplicate the key).
+SOGoUIAdditionalJSFiles = ("js/sogo-files/files.js");

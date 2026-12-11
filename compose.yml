@@ -1,0 +1,18 @@
+# Disposable database for local tests. Provision a dedicated database for deployments.
+services:
+  mariadb:
+    image: mariadb:11.8
+    environment:
+      MARIADB_DATABASE: sogo_files
+      MARIADB_USER: sogo_files
+      MARIADB_PASSWORD: local-fixture-only
+      MARIADB_RANDOM_ROOT_PASSWORD: "1"
+    ports:
+      - "127.0.0.1:53306:3306"
+    tmpfs:
+      - /var/lib/mysql
+    healthcheck:
+      test: ["CMD", "healthcheck.sh", "--connect", "--innodb_initialized"]
+      interval: 2s
+      timeout: 2s
+      retries: 15
