@@ -22,7 +22,9 @@ FIXTURE = '''document.querySelector('#fileInput').addEventListener('change', e =
 });'''
 
 
-def test_browser_workflow():
+@pytest.mark.parametrize('share_failure', ['connection-reset', 'gateway-html'])
+def test_browser_workflow(share_failure: str):
+    """Verify an uncertain share result, a successful share, and the draft handoff."""
     state = {'connected': False, 'share': None, 'path': None}
     errors = []
     with playwright.sync_playwright() as pw:
@@ -71,6 +73,18 @@ def test_browser_workflow():
             page.get_by_role('link',name='Download').click()
         assert downloaded.value.suggested_filename
         page.get_by_role('button',name='Share link').click()
+        def fail_share_once(route):
+            """Simulate a lost confirmation after the browser submits a share."""
+            if share_failure == 'connection-reset':
+                route.abort('connectionreset')
+            else:
+                route.fulfill(status=502, content_type='text/html', body='<h1>Bad Gateway</h1>')
+
+        page.route(BASE + '/SOGo/files-api/share', fail_share_once, times=1)
+        page.get_by_role('button',name='Create link').click()
+        playwright.expect(page.get_by_role('status')).to_have_text(
+            'Nextcloud may have created the link. Check sharing settings in Nextcloud before retrying.'
+        )
         page.get_by_role('button',name='Create link').click()
         playwright.expect(page.locator('.sf-share input[type=text]')).to_have_value('https://cloud.example.test/s/share')
         assert state['share']['days'] == 7

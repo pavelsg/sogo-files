@@ -1,0 +1,75 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  application:
+    name: Python, MariaDB and Chromium
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: '3.12'
+          cache: pip
+          cache-dependency-path: |
+            requirements.txt
+            requirements-test.txt
+      - name: Install test dependencies and Chromium
+        run: |
+          python -m pip install -r requirements.txt -r requirements-test.txt
+          python -m pip check
+          python -m playwright install --with-deps chromium
+      - name: Start disposable MariaDB
+        run: docker compose up -d --wait mariadb
+      - name: Run all tests
+        env:
+          RUN_BROWSER_TESTS: '1'
+          SOGO_FILES_TEST_MYSQL_DSN: 'mysql://sogo_files:local-fixture-only@127.0.0.1:53306/sogo_files?tls=disabled'
+        run: |
+          CHROMIUM_PATH="$(python - <<'PY'
+          from playwright.sync_api import sync_playwright
+
+          with sync_playwright() as playwright:
+              print(playwright.chromium.executable_path)
+          PY
+          )"
+          export CHROMIUM_PATH
+          test -x "$CHROMIUM_PATH"
+          python -m pytest -q --junitxml=test-results.xml
+          python - <<'PY'
+          from xml.etree import ElementTree
+
+          skipped = ElementTree.parse("test-results.xml").findall(".//testcase/skipped")
+          if skipped:
+              raise SystemExit(f"Required suite skipped {len(skipped)} test(s).")
+          PY
+      - name: Check frontend syntax
+        run: node --check frontend/files.js
+      - name: Stop disposable MariaDB
+        if: always()
+        run: docker compose down
+
+  sogo-session:
+    name: Packaged SOGo session probe
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build and run the offline probe
+        run: |
+          docker build --tag sogo-files-sogo-probe tests/packaged_sogo
+          docker run --rm --network none \
+            --mount "type=bind,source=$PWD,target=/source,readonly" \
+            sogo-files-sogo-probe bash /source/tests/packaged_sogo/setup.sh

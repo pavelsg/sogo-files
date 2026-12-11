@@ -4,6 +4,7 @@ import os
 import re
 import threading
 import time
+from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from datetime import date, timedelta
 from urllib.parse import quote, unquote, urlsplit
@@ -14,8 +15,9 @@ from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel, Field, SecretStr
 from starlette.concurrency import run_in_threadpool
+from starlette.types import ASGIApp, Receive, Scope, Send
 
-from backend.sogo_session import active_mailbox
+from backend.sogo_session import DEFAULT_INTERNAL_ORIGIN, active_mailbox, validate_internal_origin
 from backend.store import AccountStore, Credential, StoreError
 
 DAV = '{DAV:}'
@@ -23,6 +25,17 @@ PROPS = b'''<d:propfind xmlns:d="DAV:" xmlns:oc="http://owncloud.org/ns"><d:prop
 <d:resourcetype/><d:getcontentlength/><d:getlastmodified/><d:getcontenttype/>
 <oc:permissions/></d:prop></d:propfind>'''
 MAX_METADATA = 8 * 1024 * 1024
+FILE_CHUNK_BYTES = 64 * 1024
+ATTACHMENT_BUFFER_BUDGET = 320 * 1024 * 1024
+ATTACHMENT_MAX_CONCURRENT = 8
+SHARES_ENDPOINT = '/ocs/v2.php/apps/files_sharing/api/v1/shares'
+SHARE_OUTCOME_UNKNOWN = 'Nextcloud may have created the link. Check sharing settings in Nextcloud before retrying.'
+API_HEADERS = {
+    'Cache-Control': 'no-store',
+    'X-Content-Type-Options': 'nosniff',
+    'Referrer-Policy': 'no-referrer',
+    'Content-Security-Policy': "default-src 'none'; frame-ancestors 'none'; sandbox",
+}
 
 
 def fail(code, message):
@@ -147,9 +160,53 @@ def parse_listing(xml, requested, dav_root):
 
 
 class Share(BaseModel):
+    """Describe a request to create a read-only public Nextcloud link."""
+
     path: str = Field(max_length=4096)
     days: int = Field(default=7, ge=1, le=30)
     password: SecretStr | None = None
+
+
+class AttachmentCapacityMiddleware:
+    """Reserve attachment buffer capacity until the response is sent or cancelled."""
+
+    def __init__(self, app: ASGIApp, *, max_concurrent: int) -> None:
+        """Set the number of transfers that can hold buffers in this worker.
+
+        Args:
+            app: Downstream Files API application.
+            max_concurrent: Maximum number of in-flight attachment responses.
+        """
+        self.app = app
+        self.slots = threading.BoundedSemaphore(max_concurrent)
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        """Apply backpressure to attachment requests without queueing them.
+
+        Args:
+            scope: ASGI connection scope.
+            receive: Callback for receiving ASGI messages.
+            send: Callback for sending ASGI messages.
+        """
+        if scope['type'] != 'http' or scope['method'] != 'GET':
+            await self.app(scope, receive, send)
+            return
+        root_path = scope.get('root_path', '').rstrip('/')
+        if scope['path'] not in ('/attachment', root_path + '/attachment'):
+            await self.app(scope, receive, send)
+            return
+        if not self.slots.acquire(blocking=False):
+            response = JSONResponse(
+                {'detail': 'Attachment capacity is busy. Try again shortly.'},
+                status_code=503,
+                headers=API_HEADERS,
+            )
+            await response(scope, receive, send)
+            return
+        try:
+            await self.app(scope, receive, send)
+        finally:
+            self.slots.release()
 
 
 def create_app(
@@ -157,8 +214,8 @@ def create_app(
     transport: httpx.BaseTransport | None = None,
     *,
     sogo_transport: httpx.BaseTransport | None = None,
-):
-    """Build the Files API for one local SOGo instance.
+) -> FastAPI:
+    """Build the Files API for one configured SOGo instance.
 
     Args:
         config: Configuration mapping. Defaults to the service environment.
@@ -171,6 +228,7 @@ def create_app(
     cfg = os.environ if config is None else config
     nc = base_url(cfg['NEXTCLOUD_URL'])
     origin = base_url(cfg['PUBLIC_ORIGIN'], origin=True)
+    sogo_origin = validate_internal_origin(cfg.get('SOGO_INTERNAL_ORIGIN', DEFAULT_INTERNAL_ORIGIN))
     store = AccountStore(cfg['MYSQL_DSN'], cfg['CREDENTIAL_KEY'])
     limit = int(cfg.get('ATTACHMENT_MAX_BYTES', 15 * 1024 * 1024))
     if not 0 < limit <= 100 * 1024 * 1024:
@@ -193,12 +251,15 @@ def create_app(
 
     @app.middleware('http')
     async def no_cache(request, call_next):
+        """Apply privacy and content headers to Files API responses."""
         response = await call_next(request)
-        response.headers['Cache-Control'] = 'no-store'
-        response.headers['X-Content-Type-Options'] = 'nosniff'
-        response.headers['Referrer-Policy'] = 'no-referrer'
-        response.headers['Content-Security-Policy'] = "default-src 'none'; frame-ancestors 'none'; sandbox"
+        response.headers.update(API_HEADERS)
         return response
+
+    # Reserve headroom for bytearray growth and transfer overhead.
+    # Register outside the HTTP middleware so the slot covers downstream sends.
+    max_concurrent = min(ATTACHMENT_MAX_CONCURRENT, ATTACHMENT_BUFFER_BUDGET // (3 * limit))
+    app.add_middleware(AttachmentCapacityMiddleware, max_concurrent=max_concurrent)
 
     def session(request: Request) -> tuple[str, bytes]:
         """Validate browser request policy and resolve the native SOGo session."""
@@ -207,7 +268,7 @@ def create_app(
         if request.method != 'GET':
             if request.headers.get('origin') != origin or request.headers.get('x-sogo-files') != '1':
                 fail(403, 'Invalid request origin or CSRF header')
-        return active_mailbox(request, origin, sogo_transport)
+        return active_mailbox(request, origin, sogo_transport, internal_origin=sogo_origin)
 
     def identity(session_info: tuple[str, bytes] = Depends(session)) -> str:
         """Return the primary SOGo mailbox for an authenticated request."""
@@ -251,11 +312,15 @@ def create_app(
             fail(502, 'Invalid JSON from Nextcloud')
 
     def ocs(method, endpoint, cred, **kw):
+        """Return OCS response data and distinguish rejection from upstream failure."""
         _, raw = request(method, nc + endpoint, cred, headers={'OCS-APIRequest': 'true', 'Accept': 'application/json'}, params={'format': 'json'}, **kw)
         data = decode_json(raw).get('ocs')
         if not isinstance(data, dict) or not isinstance(data.get('meta'), dict):
             fail(502, 'Invalid Nextcloud OCS response')
-        if str(data['meta'].get('statuscode')) not in ('100', '200'):
+        status = str(data['meta'].get('statuscode'))
+        if not re.fullmatch(r'[1-4][0-9]{2}', status):
+            fail(502, 'Unexpected Nextcloud OCS status')
+        if status not in ('100', '200'):
             fail(403, 'Nextcloud policy rejected this operation')
         return data.get('data', {})
 
@@ -417,25 +482,38 @@ def create_app(
 
     @app.get('/attachment')
     def attachment(path: str, user: str = Depends(identity)):
+        """Buffer a complete attachment after enforcing the configured size limit."""
         c, r, headers = open_file(path, user)
         try:
+            # The client requested identity encoding. Decoders can expand data
+            # before the byte limit below has a chance to check it.
+            if r.headers.get('content-encoding', '').strip().lower() not in ('', 'identity'):
+                fail(502, 'Nextcloud returned an unsupported attachment encoding')
             length = r.headers.get('content-length', '')
             if length.isdecimal() and int(length) > limit:
                 fail(413, 'File exceeds the attachment limit; share a link instead')
             data = bytearray()
-            for chunk in r.iter_bytes(chunk_size=65536):
+            for chunk in r.iter_bytes(chunk_size=FILE_CHUNK_BYTES):
                 if len(data) + len(chunk) > limit:
                     fail(413, 'File exceeds the attachment limit; share a link instead')
                 data.extend(chunk)
-            return Response(bytes(data), media_type='application/octet-stream', headers=headers)
         except httpx.HTTPError:
             fail(502, 'Could not download the attachment')
         finally:
             r.close()
             c.close()
 
+        async def chunks() -> AsyncIterator[bytes]:
+            """Send bounded chunks so slow recipients apply backpressure."""
+            for offset in range(0, len(data), FILE_CHUNK_BYTES):
+                yield bytes(data[offset:offset + FILE_CHUNK_BYTES])
+
+        headers['Content-Length'] = str(len(data))
+        return StreamingResponse(chunks(), media_type='application/octet-stream', headers=headers)
+
     @app.post('/share')
     def share(item: Share, user: str = Depends(identity)):
+        """Create a public link and resolve or surface uncertain outcomes."""
         path = canonical(item.path)
         if path == '/':
             fail(400, 'Select a file or subdirectory to share')
@@ -448,8 +526,29 @@ def create_app(
                 fail(400, 'Share password too long')
             if password:
                 fields['password'] = password
-        data = ocs('POST', '/ocs/v2.php/apps/files_sharing/api/v1/shares', cred, data=fields)
-        url = safe_url(data.get('url'), nc, ['/s/', '/index.php/s/'])
-        return {'url': url, 'expires': data.get('expiration'), 'id': data.get('id')}
+        try:
+            data = ocs('POST', SHARES_ENDPOINT, cred, data=fields)
+        except HTTPException as error:
+            if error.status_code != 502:
+                raise
+            fail(502, SHARE_OUTCOME_UNKNOWN)
+        if not isinstance(data, dict):
+            fail(502, SHARE_OUTCOME_UNKNOWN)
+        share_id = data.get('id')
+        try:
+            url = safe_url(data.get('url'), nc, ['/s/', '/index.php/s/'])
+            if url.endswith('/s/'):
+                fail(502, 'Nextcloud returned a share URL without a token')
+        except (HTTPException, ValueError):
+            # A successful create response identifies its new share. Only a
+            # validated numeric ID can be used to address it for cleanup.
+            if not re.fullmatch(r'[1-9][0-9]{0,19}', str(share_id)):
+                fail(502, SHARE_OUTCOME_UNKNOWN)
+            try:
+                ocs('DELETE', f'{SHARES_ENDPOINT}/{share_id}', cred)
+            except HTTPException:
+                fail(502, SHARE_OUTCOME_UNKNOWN)
+            fail(502, 'Nextcloud returned an unusable link. The new share was revoked.')
+        return {'url': url, 'expires': data.get('expiration'), 'id': share_id}
 
     return app

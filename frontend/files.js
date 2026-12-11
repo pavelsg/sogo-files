@@ -4,6 +4,7 @@
   if (window.__sogoFilesLoaded) return;
   window.__sogoFilesLoaded = true;
   const API = '/SOGo/files-api';
+  const SHARE_OUTCOME_UNKNOWN = 'Nextcloud may have created the link. Check sharing settings in Nextcloud before retrying.';
   // SOGo loads this script from its static WebServerResources directory.
   const script = document.currentScript;
   const css = document.createElement('link');
@@ -39,7 +40,9 @@
     if (!res.ok) {
       let detail;
       try { detail = (await res.json()).detail; } catch (_) { /* gateway may return HTML */ }
-      throw new Error(typeof detail === 'string' ? detail : `Request failed (${res.status}). Check your SOGo session.`);
+      if (typeof detail === 'string') throw new Error(detail);
+      if (endpoint === '/share' && res.status >= 500) throw new Error(SHARE_OUTCOME_UNKNOWN);
+      throw new Error(`Request failed (${res.status}). Check your SOGo session.`);
     }
     return res.json();
   }
@@ -238,6 +241,7 @@
       submit.disabled = true;
       try {
         const result = await call('/share', 'POST', {path:item.path, days:Number(days.value), password:pw.value || null});
+        if (typeof result?.url !== 'string' || !result.url) throw new Error(SHARE_OUTCOME_UNKNOWN);
         if (!valid(s)) return;
         if (!box.contains(submit)) { tell(s, 'Link created. Manage it in Nextcloud if needed.'); return; }
         const input = el('input'); input.type = 'text'; input.readOnly = true; input.value = result.url;
@@ -247,7 +251,10 @@
         });
         box.replaceChildren(el('strong', 'Share link created'), input, copy, button('Done', () => { box.hidden = true; box.replaceChildren(); }));
         tell(s, 'Manage or revoke this link in Nextcloud.');
-      } catch (e) { tell(s, e.message, true); }
+      } catch (e) {
+        const detail = e instanceof TypeError || e instanceof SyntaxError ? SHARE_OUTCOME_UNKNOWN : e.message;
+        tell(s, detail, true);
+      }
       finally { pw.value = ''; submit.disabled = false; }
     }, 'sf-primary');
     box.append(daysLabel, pwLabel, submit, button('Cancel', () => { pw.value=''; box.hidden=true; box.replaceChildren(); }));
@@ -261,6 +268,7 @@
     tell(s, `Downloading ${item.name} for this draft…`);
     try {
       const res = await fetch(url('/attachment', item.path), {credentials:'same-origin', cache:'no-store', redirect:'error', headers:{'X-SOGo-Files':'1'}});
+      if (res.status === 503) throw new Error('Attachments are temporarily unavailable. Try again shortly.');
       if (!res.ok) throw new Error(`Attachment fetch failed (${res.status}). Download manually or share a link instead.`);
       const blob = await res.blob();
       if (blob.size > s.limit) throw new Error('Attachment size exceeds limit.');
