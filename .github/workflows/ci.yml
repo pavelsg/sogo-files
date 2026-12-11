@@ -2,6 +2,8 @@ name: CI
 
 on:
   push:
+    branches: ['**']
+    tags: ['v[0-9]+.[0-9]+.[0-9]+']
   pull_request:
   workflow_dispatch:
 
@@ -16,6 +18,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ github.sha }}
           persist-credentials: false
       - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
         with:
@@ -66,6 +69,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ github.sha }}
           persist-credentials: false
       - name: Build and run the offline probe
         run: |
@@ -73,3 +77,57 @@ jobs:
           docker run --rm --network none \
             --mount "type=bind,source=$PWD,target=/source,readonly" \
             sogo-files-sogo-probe bash /source/tests/packaged_sogo/setup.sh
+
+  publish-release:
+    name: Publish tagged source release
+    needs: [application, sogo-session]
+    if: github.event_name == 'push' && github.ref_type == 'tag' && !github.event.deleted
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    concurrency:
+      group: release-${{ github.ref }}
+      cancel-in-progress: false
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Generate the release manifest
+        id: manifest
+        run: |
+          commit_sha="$(git rev-parse 'HEAD^{commit}')"
+          test "$commit_sha" = "$(git rev-parse "${GITHUB_SHA}^{commit}")"
+          source_dir="$(mktemp -d "$RUNNER_TEMP/sogo-files-source.XXXXXX")"
+          git archive --format=tar "$commit_sha" | tar -xf - -C "$source_dir"
+          if [[ -n "$(find "$source_dir" \( -iname '.env' -o -iname '.env.*' -o -iname '*.env' \) -print -quit)" ]]; then
+            echo 'The release source archive contains an environment file.' >&2
+            exit 1
+          fi
+          manifest="$(python3 scripts/release_manifest.py --source-dir "$source_dir" \
+            --tag "$GITHUB_REF_NAME" --commit-sha "$commit_sha")"
+          printf '%s\n' "$manifest" > "$RUNNER_TEMP/sogo-files-release.json"
+          printf 'commit_sha=%s\n' "$commit_sha" >> "$GITHUB_OUTPUT"
+      - name: Create the GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TESTED_COMMIT: ${{ steps.manifest.outputs.commit_sha }}
+        run: |
+          existing="$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
+            --jq ".[] | select(.tag_name == \"$GITHUB_REF_NAME\") | .id")"
+          if [[ -n "$existing" ]]; then
+            echo 'A release for this tag already exists.' >&2
+            exit 1
+          fi
+          remote_commit="$(gh api "repos/$GITHUB_REPOSITORY/commits/refs%2Ftags%2F$GITHUB_REF_NAME" --jq .sha)"
+          if [[ "$remote_commit" != "$TESTED_COMMIT" ]]; then
+            echo 'The remote tag does not point to the tested commit.' >&2
+            exit 1
+          fi
+          gh release create "$GITHUB_REF_NAME" "$RUNNER_TEMP/sogo-files-release.json" \
+            --repo "$GITHUB_REPOSITORY" --verify-tag --target "$TESTED_COMMIT" \
+            --title "$GITHUB_REF_NAME" --notes 'The attached source manifest contains the deployment digest.'
