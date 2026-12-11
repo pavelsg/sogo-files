@@ -50,6 +50,18 @@ MAX_METADATA = 8 * 1024 * 1024
 FILE_CHUNK_BYTES = 64 * 1024
 ATTACHMENT_BUFFER_BUDGET = 320 * 1024 * 1024
 ATTACHMENT_MAX_CONCURRENT = 8
+THUMBNAIL_ENDPOINT = '/index.php/core/preview.png'
+THUMBNAIL_LIMIT = 512 * 1024
+THUMBNAIL_MAX_CONCURRENT = 12
+THUMBNAIL_TIMEOUT = httpx.Timeout(10, connect=5)
+THUMBNAIL_SIZE = {'x': '384', 'y': '256'}
+THUMBNAIL_UNAVAILABLE = 'A thumbnail is unavailable for this file'
+THUMBNAIL_SIGNATURES = {
+    'image/png': (b'\x89PNG\r\n\x1a\n',),
+    'image/jpeg': (b'\xff\xd8\xff',),
+    'image/gif': (b'GIF87a', b'GIF89a'),
+}
+THUMBNAIL_TYPES = {*THUMBNAIL_SIGNATURES, 'image/webp'}
 SHARES_ENDPOINT = '/ocs/v2.php/apps/files_sharing/api/v1/shares'
 REMOTE_SHARES_ENDPOINT = '/ocs/v2.php/apps/files_sharing/api/v1/remote_shares'
 DAV_ENDPOINT = '/remote.php/dav/'
@@ -64,6 +76,53 @@ API_HEADERS = {
 
 def fail(code, message):
     raise HTTPException(code, message)
+
+
+def read_bounded_file(
+    response: httpx.Response,
+    limit: int,
+    *,
+    size_error: str,
+    encoding_error: str,
+) -> bytearray:
+    """Buffer an unencoded Nextcloud file up to the caller's byte limit.
+
+    Args:
+        response: An open response from the configured Nextcloud server.
+        limit: Maximum body size in bytes.
+        size_error: Detail for an oversized body.
+        encoding_error: Detail for a body with unsupported content encoding.
+
+    Returns:
+        Buffered file bytes.
+    """
+    # A content decoder could expand the body before the byte check.
+    if response.headers.get('content-encoding', '').strip().lower() not in ('', 'identity'):
+        fail(502, encoding_error)
+    length = response.headers.get('content-length', '').lstrip('0')
+    if length.isascii() and length.isdecimal() and (len(length) > 20 or int(length) > limit):
+        fail(413, size_error)
+    data = bytearray()
+    for chunk in response.iter_bytes(chunk_size=FILE_CHUNK_BYTES):
+        if len(data) + len(chunk) > limit:
+            fail(413, size_error)
+        data.extend(chunk)
+    return data
+
+
+def matches_thumbnail_type(data: bytearray, media_type: str) -> bool:
+    """Recognize the raster signature corresponding to a thumbnail's MIME type.
+
+    Args:
+        data: Buffered Nextcloud response bytes.
+        media_type: Lowercase MIME type without parameters.
+
+    Returns:
+        True when the declared type and file signature agree.
+    """
+    if media_type == 'image/webp':
+        return data.startswith(b'RIFF') and data[8:12] == b'WEBP'
+    return data.startswith(THUMBNAIL_SIGNATURES.get(media_type, ()))
 
 
 class FileView(StrEnum):
@@ -416,21 +475,24 @@ class Share(BaseModel):
     password: SecretStr | None = None
 
 
-class AttachmentCapacityMiddleware:
-    """Reserve attachment buffer capacity until the response is sent or cancelled."""
+class FileCapacityMiddleware:
+    """Reserve buffer capacity for each file operation through the response send."""
 
-    def __init__(self, app: ASGIApp, *, max_concurrent: int) -> None:
-        """Set the number of transfers that can hold buffers in this worker.
+    def __init__(self, app: ASGIApp, *, max_attachments: int) -> None:
+        """Allocate separate capacity for thumbnails and attachments.
 
         Args:
             app: Downstream Files API application.
-            max_concurrent: Maximum number of in-flight attachment responses.
+            max_attachments: Maximum number of in-flight attachment responses.
         """
         self.app = app
-        self.slots = threading.BoundedSemaphore(max_concurrent)
+        self.operations = {
+            '/attachment': ('Attachment', threading.BoundedSemaphore(max_attachments)),
+            '/thumbnail': ('Thumbnail', threading.BoundedSemaphore(THUMBNAIL_MAX_CONCURRENT)),
+        }
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
-        """Apply backpressure to attachment requests without queueing them.
+        """Apply backpressure to buffered file requests without queueing them.
 
         Args:
             scope: ASGI connection scope.
@@ -440,13 +502,18 @@ class AttachmentCapacityMiddleware:
         if scope['type'] != 'http' or scope['method'] != 'GET':
             await self.app(scope, receive, send)
             return
+        path = scope['path']
         root_path = scope.get('root_path', '').rstrip('/')
-        if scope['path'] not in ('/attachment', root_path + '/attachment'):
+        if root_path and path.startswith(root_path + '/'):
+            path = path.removeprefix(root_path)
+        operation = self.operations.get(path)
+        if operation is None:
             await self.app(scope, receive, send)
             return
-        if not self.slots.acquire(blocking=False):
+        label, slots = operation
+        if not slots.acquire(blocking=False):
             response = JSONResponse(
-                {'detail': 'Attachment capacity is busy. Try again shortly.'},
+                {'detail': f'{label} capacity is busy. Try again shortly.'},
                 status_code=503,
                 headers=API_HEADERS,
             )
@@ -455,7 +522,7 @@ class AttachmentCapacityMiddleware:
         try:
             await self.app(scope, receive, send)
         finally:
-            self.slots.release()
+            slots.release()
 
 
 def create_app(
@@ -508,7 +575,7 @@ def create_app(
     # Reserve headroom for bytearray growth and transfer overhead.
     # Register outside the HTTP middleware so the slot covers downstream sends.
     max_concurrent = min(ATTACHMENT_MAX_CONCURRENT, ATTACHMENT_BUFFER_BUDGET // (3 * limit))
-    app.add_middleware(AttachmentCapacityMiddleware, max_concurrent=max_concurrent)
+    app.add_middleware(FileCapacityMiddleware, max_attachments=max_concurrent)
 
     def session(request: Request) -> tuple[str, bytes]:
         """Validate browser request policy and resolve the native SOGo session."""
@@ -808,18 +875,11 @@ def create_app(
         """Buffer a complete attachment after enforcing the configured size limit."""
         c, r, headers = open_file(path, user)
         try:
-            # The client requested identity encoding. Decoders can expand data
-            # before the byte limit below has a chance to check it.
-            if r.headers.get('content-encoding', '').strip().lower() not in ('', 'identity'):
-                fail(502, 'Nextcloud returned an unsupported attachment encoding')
-            length = r.headers.get('content-length', '')
-            if length.isdecimal() and int(length) > limit:
-                fail(413, 'File exceeds the attachment limit; share a link instead')
-            data = bytearray()
-            for chunk in r.iter_bytes(chunk_size=FILE_CHUNK_BYTES):
-                if len(data) + len(chunk) > limit:
-                    fail(413, 'File exceeds the attachment limit; share a link instead')
-                data.extend(chunk)
+            data = read_bounded_file(
+                r, limit,
+                size_error='File exceeds the attachment limit; share a link instead',
+                encoding_error='Nextcloud returned an unsupported attachment encoding',
+            )
         except httpx.HTTPError:
             fail(502, 'Could not download the attachment')
         finally:
@@ -833,6 +893,48 @@ def create_app(
 
         headers['Content-Length'] = str(len(data))
         return StreamingResponse(chunks(), media_type='application/octet-stream', headers=headers)
+
+    @app.get('/thumbnail')
+    def thumbnail(path: str, user: str = Depends(identity)) -> Response:
+        """Return a generated gallery thumbnail for a readable Nextcloud file.
+
+        Args:
+            path: Logical file path in the linked account.
+            user: Authenticated SOGo mailbox.
+
+        Returns:
+            A bounded raster image that can render on the SOGo origin.
+        """
+        path = canonical(path)
+        if path == '/':
+            fail(400, 'Select a file, not the root directory')
+        cred = account(user)
+        params = {
+            'file': path, **THUMBNAIL_SIZE, 'a': '1',
+            'mode': 'fill', 'forceIcon': '0', 'mimeFallback': '0',
+        }
+        try:
+            with client(cred) as c, c.stream(
+                'GET', nc + THUMBNAIL_ENDPOINT, params=params, timeout=THUMBNAIL_TIMEOUT,
+            ) as response:
+                # Nextcloud can report a disabled or unsupported preview as either status.
+                if response.status_code in (400, 404):
+                    fail(404, THUMBNAIL_UNAVAILABLE)
+                check(response, (200,))
+                media_type = response.headers.get('content-type', '').partition(';')[0].strip().lower()
+                if media_type not in THUMBNAIL_TYPES:
+                    fail(404, THUMBNAIL_UNAVAILABLE)
+                data = read_bounded_file(
+                    response, THUMBNAIL_LIMIT,
+                    size_error='Nextcloud thumbnail exceeds the size limit',
+                    encoding_error='Nextcloud returned an unsupported thumbnail encoding',
+                )
+        except httpx.HTTPError:
+            fail(502, 'Could not load a thumbnail from Nextcloud')
+
+        if not matches_thumbnail_type(data, media_type):
+            fail(404, THUMBNAIL_UNAVAILABLE)
+        return Response(bytes(data), media_type=media_type, headers={'Cross-Origin-Resource-Policy': 'same-origin'})
 
     @app.post('/share')
     def share(item: Share, user: str = Depends(identity)):

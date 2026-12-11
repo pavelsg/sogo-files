@@ -18,11 +18,13 @@
   const NATIVE_MODULE_PATH = /\/(?:Mail|Contacts|Calendar)\/?$/;
   const INPUT = '#mailEditor input#fileInput[type="file"]';
   const NARROW = window.matchMedia('(max-width: 760px)');
+  const THUMBNAIL_EXTENSIONS = /\.(?:avif|bmp|gif|heic|heif|jpe?g|png|tiff?|webp|pdf|docx?|od[ptsg]|pptx?|xlsx?|mp4|mov|webm)$/i;
   const VIEWS = {
     all: 'All files', personal: 'Personal files', recent: 'Recent', favorites: 'Favorites',
     'shared-with-you': 'Shared with you', 'shared-by-you': 'Shared by you', 'shared-by-link': 'Shared by link',
     'team-folders': 'Team folders', tags: 'Tags', 'folder-tree': 'Folder tree'
   };
+  const layoutPreferences = {workspace: 'list', picker: 'list'};
   let active = null;
 
   function el(tag, text, cls) {
@@ -40,6 +42,12 @@
   // Filled 24px Material Icons from Google's material-design-icons repository (Apache-2.0).
   const ICONS = {
     folder: 'M10 4H4c-1.1 0-1.99.9-1.99 2L2 18c0 1.1.9 2 2 2h16c1.1 0 2-.9 2-2V8c0-1.1-.9-2-2-2h-8l-2-2z',
+    insert_drive_file: 'M6 2c-1.1 0-1.99.9-1.99 2L4 20c0 1.1.89 2 1.99 2H18c1.1 0 2-.9 2-2V8l-6-6H6zm7 7V3.5L18.5 9H13z',
+    view_list: 'M3,14h4v-4H3V14z M3,19h4v-4H3V19z M3,9h4V5H3V9z M8,14h13v-4H8V14z M8,19h13v-4H8V19z M8,5v4h13V5H8z',
+    view_module: 'M14.67,5v6.5H9.33V5H14.67z M15.67,11.5H21V5h-5.33V11.5z M14.67,19v-6.5H9.33V19H14.67z M15.67,12.5V19H21v-6.5H15.67z M8.33,12.5H3V19h5.33V12.5z M8.33,11.5V5H3v6.5H8.33z',
+    more_vert: 'M12 8c1.1 0 2-.9 2-2s-.9-2-2-2-2 .9-2 2 .9 2 2 2zm0 2c-1.1 0-2 .9-2 2s.9 2 2 2 2-.9 2-2-.9-2-2-2zm0 6c-1.1 0-2 .9-2 2s.9 2 2 2 2-.9 2-2-.9-2-2-2z',
+    file_download: 'M19 9h-4V3H9v6H5l7 7 7-7zM5 18v2h14v-2H5z',
+    link: 'M3.9 12c0-1.71 1.39-3.1 3.1-3.1h4V7H7c-2.76 0-5 2.24-5 5s2.24 5 5 5h4v-1.9H7c-1.71 0-3.1-1.39-3.1-3.1zM8 13h8v-2H8v2zm9-6h-4v1.9h4c1.71 0 3.1 1.39 3.1 3.1s-1.39 3.1-3.1 3.1h-4V17h4c2.76 0 5-2.24 5-5s-2.24-5-5-5z',
     person: 'M12 12c2.21 0 4-1.79 4-4s-1.79-4-4-4-4 1.79-4 4 1.79 4 4 4zm0 2c-2.67 0-8 1.34-8 4v2h16v-2c0-2.66-5.33-4-8-4z',
     history: 'M13 3c-4.97 0-9 4.03-9 9H1l3.89 3.89.07.14L9 12H6c0-3.87 3.13-7 7-7s7 3.13 7 7-3.13 7-7 7c-1.93 0-3.68-.79-4.94-2.06l-1.42 1.42C8.27 19.99 10.51 21 13 21c4.97 0 9-4.03 9-9s-4.03-9-9-9zm-1 5v5l4.28 2.54.72-1.21-3.5-2.08V8H12z',
     star: 'M12 17.27 18.18 21l-1.64-7.03L22 9.24l-7.19-.61L12 2 9.19 8.63 2 9.24l5.46 4.73L5.82 21z',
@@ -129,6 +137,7 @@
     if (!active) return;
     const s = active;
     active = null;
+    closeRowMenu(s);
     s.listRequest?.abort();
     for (const request of s.treeRequests ?? []) request.abort();
     s.root.remove();
@@ -250,13 +259,19 @@
     const body = el('div', undefined, 'sf-body');
     const shareBox = el('div', undefined, 'sf-share');
     shareBox.hidden = true;
+    const layoutContext = input ? 'picker' : 'workspace';
     const s = {
       root, trigger, input, account, controls, crumbs, status, body, shareBox,
-      path: '/', view: 'all', tag: null, seq: 0, busy: false, limit: 0, flow: 0, connected: false
+      path: '/', view: 'all', tag: null, seq: 0, busy: false, limit: 0, flow: 0, connected: false,
+      layoutContext, itemLayout: layoutPreferences[layoutContext], items: null
     };
+    body.addEventListener('scroll', () => closeRowMenu(s, true));
+    s.layoutSwitch = createLayoutSwitch(s);
     if (input) {
       header.append(title, account, closeButton);
-      root.append(header, controls, crumbs, status, shareBox, body);
+      const locationBar = el('div', undefined, 'sf-picker-location');
+      locationBar.append(crumbs, s.layoutSwitch);
+      root.append(header, controls, locationBar, status, shareBox, body);
     } else {
       const surface = el('div', undefined, 'sf-surface');
       const drawer = iconButton('Browse file views', 'menu', () => setSidebarOpen(s, !s.drawerOpen), 'sf-drawer-button');
@@ -265,7 +280,7 @@
       s.drawer = drawer;
       composeSidebar(s);
       title.classList.add('sf-screen-reader');
-      header.append(drawer, crumbs, controls, closeButton);
+      header.append(drawer, crumbs, s.layoutSwitch, controls, closeButton);
       surface.append(header, status, shareBox, body);
       root.append(title, s.sidebar, surface);
       breadcrumbs(s);
@@ -280,6 +295,34 @@
     layout(s);
     (input ? closeButton : title).focus();
     refresh(s);
+  }
+
+  /**
+   * Create the presentation switch for the currently loaded listing.
+   *
+   * @param {Object} s Active Files workspace or picker state.
+   * @returns {HTMLDivElement} Group of mutually exclusive layout controls.
+   */
+  function createLayoutSwitch(s) {
+    const group = el('div', undefined, 'sf-layout-switch');
+    group.setAttribute('role', 'group');
+    group.setAttribute('aria-label', 'File layout');
+    group.hidden = true;
+    for (const [mode, label, icon] of [['list', 'List view', 'view_list'], ['gallery', 'Gallery view', 'view_module']]) {
+      const control = iconButton(label, icon, () => {
+        if (s.itemLayout === mode) return;
+        group.querySelector('[aria-pressed="true"]').setAttribute('aria-pressed', 'false');
+        control.setAttribute('aria-pressed', 'true');
+        s.itemLayout = mode;
+        layoutPreferences[s.layoutContext] = mode;
+        if (s.items) renderListing(s);
+      });
+      // These controls supply their own pressed states within the segmented switch.
+      control.classList.remove('md-button');
+      control.setAttribute('aria-pressed', String(mode === s.itemLayout));
+      group.append(control);
+    }
+    return group;
   }
 
   /** Update the navigation drawer and its disclosure control together. */
@@ -442,8 +485,10 @@
 
   /** Load the connection and show either browsing or authorization controls. */
   async function refresh(s) {
+    closeRowMenu(s);
     const version = ++s.seq;
     s.listRequest?.abort();
+    s.layoutSwitch.hidden = true;
     tell(s, 'Checking connection…');
     try {
       const st = await call('/status');
@@ -452,6 +497,7 @@
       s.limit = st.attachmentMaxBytes;
       s.account.textContent = st.connected ? `Connected as ${st.account}` : (s.input ? '' : 'Nextcloud');
       s.controls.replaceChildren();
+      s.items = null;
       s.body.replaceChildren();
       s.shareBox.hidden = true;
       if (s.views) {
@@ -542,6 +588,7 @@
   /** Replace the current listing and cancel navigation that can no longer be shown. */
   async function browse(s, path = s.path, view = s.view, tag = s.tag) {
     if (!valid(s) || !s.connected) return;
+    closeRowMenu(s);
     const version = ++s.seq;
     s.listRequest?.abort();
     const request = new AbortController();
@@ -549,6 +596,9 @@
     s.view = view;
     s.path = path;
     s.tag = tag;
+    s.items = null;
+    const isTagIndex = view === 'tags' && !tag;
+    s.layoutSwitch.hidden = isTagIndex;
     s.shareBox.hidden = true;
     s.shareBox.replaceChildren();
     s.body.replaceChildren();
@@ -562,9 +612,11 @@
       s.path = data.path;
       breadcrumbs(s);
       updateSelection(s);
-      const isTagIndex = s.view === 'tags' && !s.tag;
       if (isTagIndex) renderTags(s, data.tags);
-      else render(s, data.items);
+      else {
+        s.items = data.items;
+        renderListing(s);
+      }
       const count = isTagIndex ? data.tags.length : data.items.length;
       const unit = isTagIndex ? 'tag' : 'item';
       tell(s, `${count} ${unit}${count === 1 ? '' : 's'}`);
@@ -600,13 +652,158 @@
     a.download = item.name; a.rel = 'noreferrer';
     return a;
   }
-  /** Render the file listing with actions appropriate to its entry point. */
-  function render(s, items) {
+  /** Render the loaded listing in the selected layout without fetching it again. */
+  function renderListing(s) {
+    closeRowMenu(s);
+    const items = s.items;
+    s.body.replaceChildren();
+    s.body.scrollTop = 0;
     if (!items.length) {
       const folder = ['all', 'personal', 'folder-tree'].includes(s.view);
       s.body.append(el('p', folder ? 'This folder is empty.' : 'No files to show.', 'sf-muted'));
-      return;
+    } else {
+      s.body.append(s.itemLayout === 'gallery' ? renderGallery(s, items) : renderTable(s, items));
     }
+  }
+
+  /** Open a listed folder, retaining navigation scoped to a file hierarchy. */
+  function openFolder(s, item) {
+    const view = ['personal', 'folder-tree'].includes(s.view) ? s.view : 'all';
+    browse(s, item.path, view, null);
+  }
+
+  /** Create the immediate attachment action for a file in the composer. */
+  function attachmentButton(s, item) {
+    const attach = button('Attach', () => attachFile(s, item, attach), 'sf-primary');
+    if (item.size != null && item.size > s.limit) {
+      attach.disabled = true;
+      attach.title = 'File exceeds attachment limit';
+    }
+    return attach;
+  }
+
+  /** Create the download and sharing controls available for this entry. */
+  function secondaryActions(s, item) {
+    const actions = [];
+    if (item.type !== 'directory') actions.push(downloadLink(item));
+    if (!s.input) actions.push(button('Share link', () => shareForm(s, item)));
+    return actions;
+  }
+
+  /** Dismiss the current List actions menu and optionally return focus to its row. */
+  function closeRowMenu(s, restoreFocus = false) {
+    if (!s.rowMenu) return;
+    const {menu, trigger} = s.rowMenu;
+    s.rowMenu = null;
+    trigger.setAttribute('aria-expanded', 'false');
+    trigger.removeAttribute('aria-controls');
+    menu.remove();
+    if (restoreFocus && trigger.isConnected) trigger.focus({preventScroll: true});
+  }
+
+  /** Position the root-level menu inside Files, clear of the scrolling table. */
+  function positionRowMenu(root, trigger, menu) {
+    const bounds = root.getBoundingClientRect();
+    const anchor = trigger.getBoundingClientRect();
+    const gap = 4;
+    const inset = 8;
+    const width = menu.offsetWidth;
+    const height = menu.offsetHeight;
+    const below = anchor.bottom - bounds.top + gap;
+    const above = anchor.top - bounds.top - height - gap;
+    const left = Math.min(anchor.right - bounds.left - width, bounds.width - width - inset);
+    const top = below + height <= bounds.height - inset ? below : above;
+    menu.style.left = `${Math.max(inset, left)}px`;
+    menu.style.top = `${Math.max(inset, top)}px`;
+  }
+
+  /**
+   * Present the actions outside the scrolling List and move focus into the menu.
+   *
+   * @param {Object} s Active Files workspace or picker state.
+   * @param {Object} item Entry owning the actions.
+   * @param {HTMLButtonElement} trigger Button anchoring the menu.
+   * @param {boolean} startAtEnd Whether to focus the last item when opened via Up.
+   */
+  function openRowMenu(s, item, trigger, startAtEnd = false) {
+    closeRowMenu(s);
+    const menu = el('div', undefined, 'sf-row-menu');
+    menu.id = 'sf-row-menu';
+    menu.setAttribute('role', 'menu');
+    menu.setAttribute('aria-label', `Actions for ${item.name}`);
+    const actions = secondaryActions(s, item);
+    for (const control of actions) {
+      const downloadsFile = control instanceof HTMLAnchorElement;
+      control.prepend(materialIcon(downloadsFile ? 'file_download' : 'link'));
+      control.setAttribute('role', 'menuitem');
+      control.tabIndex = -1;
+      control.addEventListener('click', () => {
+        if (downloadsFile) {
+          // Let the browser activate the download before removing its link.
+          setTimeout(() => {
+            if (s.rowMenu?.menu === menu) closeRowMenu(s, true);
+          }, 0);
+        } else {
+          closeRowMenu(s);
+          s.shareBox.querySelector('input')?.focus();
+        }
+      });
+      menu.append(control);
+    }
+    menu.addEventListener('keydown', event => {
+      const current = actions.indexOf(document.activeElement);
+      if (event.key === 'Tab') {
+        closeRowMenu(s, true);
+        return;
+      }
+      let next;
+      switch (event.key) {
+        case 'ArrowDown': next = (current + 1) % actions.length; break;
+        case 'ArrowUp': next = (current + actions.length - 1) % actions.length; break;
+        case 'Home': next = 0; break;
+        case 'End': next = actions.length - 1; break;
+        case ' ':
+          event.preventDefault();
+          event.stopPropagation();
+          actions[current]?.click();
+          return;
+        default: return;
+      }
+      event.preventDefault();
+      event.stopPropagation();
+      actions[next].focus({preventScroll: true});
+    });
+    menu.addEventListener('focusout', event => {
+      const next = event.relatedTarget;
+      if (next && next !== trigger && !menu.contains(next) && s.rowMenu?.menu === menu) closeRowMenu(s);
+    });
+    s.rowMenu = {menu, trigger};
+    s.root.append(menu);
+    trigger.setAttribute('aria-expanded', 'true');
+    trigger.setAttribute('aria-controls', menu.id);
+    positionRowMenu(s.root, trigger, menu);
+    actions[startAtEnd ? actions.length - 1 : 0].focus({preventScroll: true});
+  }
+
+  /** Create the keyboard-accessible three-dot menu button for a List entry. */
+  function rowMenuButton(s, item) {
+    const trigger = iconButton(`More actions for ${item.name}`, 'more_vert', () => {
+      if (s.rowMenu?.trigger === trigger) closeRowMenu(s, true);
+      else openRowMenu(s, item, trigger);
+    });
+    trigger.setAttribute('aria-haspopup', 'menu');
+    trigger.setAttribute('aria-expanded', 'false');
+    trigger.addEventListener('keydown', event => {
+      if (event.key !== 'ArrowDown' && event.key !== 'ArrowUp') return;
+      event.preventDefault();
+      event.stopPropagation();
+      openRowMenu(s, item, trigger, event.key === 'ArrowUp');
+    });
+    return trigger;
+  }
+
+  /** Build the standard Files table with size, date, and actions columns. */
+  function renderTable(s, items) {
     const table = el('table', undefined, 'sf-table');
     const head = el('thead'); const tr = el('tr');
     for (const name of ['Name', 'Size', 'Modified', 'Actions']) tr.append(el('th', name));
@@ -618,23 +815,77 @@
       const icon = el('span', dir ? 'folder' : 'insert_drive_file', 'material-icons sf-icon');
       icon.setAttribute('aria-hidden', 'true');
       name.append(icon);
-      if (dir) {
-        const view = ['personal', 'folder-tree'].includes(s.view) ? s.view : 'all';
-        name.append(button(item.name, () => browse(s, item.path, view, null), 'sf-name'));
-      }
+      if (dir) name.append(button(item.name, () => openFolder(s, item), 'sf-name'));
       else name.append(el('span', item.name, 'sf-filename'));
       const actions = el('td', undefined, 'sf-actions');
-      if (!dir) actions.append(downloadLink(item));
-      if (!s.input) actions.append(button('Share link', () => shareForm(s, item)));
-      if (s.input && !dir) {
-        const attach = button('Attach', () => attachFile(s, item, attach), 'sf-primary');
-        if (item.size != null && item.size > s.limit) { attach.disabled = true; attach.title = 'File exceeds attachment limit'; }
-        actions.append(attach);
-      }
+      if (s.input && !dir) actions.append(attachmentButton(s, item));
+      if (!s.input || !dir) actions.append(rowMenuButton(s, item));
       row.append(name, el('td', size(item.size)), el('td', humanDate(item.modified)), actions);
       rows.append(row);
     }
-    table.append(rows); s.body.append(table);
+    table.append(rows);
+    return table;
+  }
+
+  /**
+   * Create a decorative thumbnail with an icon visible until an image loads.
+   *
+   * @param {Object} item File listing entry.
+   * @returns {HTMLSpanElement} Gallery thumbnail or folder artwork.
+   */
+  function galleryArt(item) {
+    const folder = item.type === 'directory';
+    const art = el('span', undefined, 'sf-gallery-art');
+    const icon = materialIcon(folder ? 'folder' : 'insert_drive_file');
+    art.setAttribute('aria-hidden', 'true');
+    art.append(icon);
+    if (!folder && THUMBNAIL_EXTENSIONS.test(item.name)) {
+      const thumbnail = el('img', undefined, 'sf-gallery-image');
+      thumbnail.alt = '';
+      thumbnail.loading = 'lazy';
+      thumbnail.decoding = 'async';
+      thumbnail.addEventListener('load', () => {
+        icon.setAttribute('hidden', '');
+        thumbnail.classList.add('sf-thumbnail-loaded');
+      }, {once: true});
+      thumbnail.addEventListener('error', () => thumbnail.remove(), {once: true});
+      thumbnail.src = url('/thumbnail', item.path);
+      art.append(thumbnail);
+    }
+    return art;
+  }
+
+  /**
+   * Build a gallery of the same entries and actions offered in the table.
+   *
+   * @param {Object} s Active Files workspace or picker state.
+   * @param {Array<Object>} items Current file listing.
+   * @returns {HTMLUListElement} Grid of gallery cards in listing order.
+   */
+  function renderGallery(s, items) {
+    const gallery = el('ul', undefined, 'sf-gallery');
+    gallery.setAttribute('role', 'list');
+    gallery.setAttribute('aria-label', 'Files gallery');
+    for (const item of items) {
+      const card = el('li', undefined, 'sf-gallery-card');
+      const art = galleryArt(item);
+      const name = el('span', item.name, 'sf-gallery-name');
+      if (item.type === 'directory') {
+        const folder = button(undefined, () => openFolder(s, item), 'sf-gallery-folder');
+        folder.append(art, name);
+        card.append(folder);
+      } else {
+        card.append(art, name);
+      }
+      const details = [size(item.size), humanDate(item.modified)].filter(Boolean);
+      if (details.length) card.append(el('p', details.join(' · '), 'sf-gallery-details'));
+      const actions = el('div', undefined, 'sf-gallery-actions');
+      actions.append(...secondaryActions(s, item));
+      if (s.input && item.type !== 'directory') actions.append(attachmentButton(s, item));
+      if (actions.hasChildNodes()) card.append(actions);
+      gallery.append(card);
+    }
+    return gallery;
   }
   /** Present the public-link form for the selected file or folder. */
   function shareForm(s, item) {
@@ -671,10 +922,47 @@
     }, 'sf-primary');
     box.append(daysLabel, pwLabel, submit, button('Cancel', () => { pw.value=''; box.hidden=true; box.replaceChildren(); }));
   }
+  /**
+   * Hand one file to the native uploader for this draft.
+   *
+   * @param {Element} editor Native composer that owns the upload queue.
+   * @param {HTMLInputElement} input File control belonging to that composer.
+   * @param {File} file Original downloaded file to enqueue.
+   */
+  function handOffAttachment(editor, input, file) {
+    const transfer = new DataTransfer();
+    transfer.items.add(file);
+    if (editor.matches('[nv-file-drop][uploader]') && typeof DragEvent === 'function') {
+      // The drop handler queues files without replacing the native file input.
+      editor.dispatchEvent(new DragEvent('drop', {dataTransfer: transfer, cancelable: true}));
+      return;
+    }
+
+    // The fallback sends one file. Suppress angular-file-upload's input replacement
+    // for this event and then restore the native control's multiple-selection setting.
+    const multiple = input.getAttribute('multiple');
+    input.removeAttribute('multiple');
+    try {
+      input.files = transfer.files;
+      if (input.files.length !== 1 || input.files[0].name !== file.name) {
+        throw new Error('Browser rejected the attachment.');
+      }
+      input.dispatchEvent(new Event('change', {bubbles:true}));
+    } finally {
+      input.value = '';
+      if (multiple !== null) input.setAttribute('multiple', multiple);
+    }
+  }
+
+  /** Fetch a file and deliver it only while the original draft is open. */
   async function attachFile(s, item, trigger) {
     if (!valid(s) || s.busy) return;
     const input = s.input;
-    if (!input?.isConnected || !input.matches(INPUT)) { tell(s, 'The original draft is no longer available.', true); return; }
+    const editor = s.root.parentElement;
+    if (!input?.isConnected || !input.matches(INPUT) || input.closest('#mailEditor') !== editor) {
+      tell(s, 'The original draft is no longer available.', true);
+      return;
+    }
     if (typeof DataTransfer !== 'function' || typeof File !== 'function') { tell(s, 'Browser cannot inject attachments. Download the file and attach it normally.', true); return; }
     s.busy = true; trigger.disabled = true;
     tell(s, `Downloading ${item.name} for this draft…`);
@@ -684,17 +972,11 @@
       if (!res.ok) throw new Error(`Attachment fetch failed (${res.status}). Download manually or share a link instead.`);
       const blob = await res.blob();
       if (blob.size > s.limit) throw new Error('Attachment size exceeds limit.');
-      if (!valid(s) || !input.isConnected || !input.matches(INPUT)) return;
-      const dt = new DataTransfer();
-      dt.items.add(new File([blob], item.name, {type:'application/octet-stream'}));
-      input.files = dt.files;
-      if (input.files.length !== 1 || input.files[0].name !== item.name) throw new Error('Browser rejected the attachment.');
-      // Uses SOGo's existing angular-file-upload nv-file-select listener.
-      input.dispatchEvent(new Event('change', {bubbles:true}));
+      if (!valid(s) || !input.isConnected || !input.matches(INPUT) || input.closest('#mailEditor') !== editor) return;
+      handOffAttachment(editor, input, new File([blob], item.name, {type:'application/octet-stream'}));
       close();
       // Do not infer success from dispatchEvent. SOGo owns upload, progress and errors.
-      const editor = input.closest('#mailEditor');
-      if (editor) {
+      if (editor.isConnected) {
         const note = el('p', 'File handed to SOGo. Verify it appears in the attachment list and finishes uploading before sending.', 'sf-attachment-note');
         note.setAttribute('role', 'status');
         editor.querySelector('.sf-attachment-note')?.remove();
@@ -721,7 +1003,11 @@
     for (const input of document.querySelectorAll(INPUT)) {
       const parent = input.parentElement;
       if (parent.querySelector('.sf-attach')) continue;
-      const b = button('Attach from Files', () => open(b, input), 'sf-attach');
+      const b = button('Attach from Files', () => {
+        // SOGo can render a fresh input while leaving this toolbar in place.
+        const currentInput = parent.querySelector(INPUT);
+        if (currentInput) open(b, currentInput);
+      }, 'sf-attach');
       b.setAttribute('aria-expanded', 'false');
       parent.append(b);
     }
@@ -733,12 +1019,23 @@
   });
   function start() { observer.observe(document.body, {childList:true, subtree:true}); inject(); }
   if (document.body) start(); else document.addEventListener('DOMContentLoaded', start, {once:true});
-  window.addEventListener('resize', () => { if (active) layout(active); });
+  window.addEventListener('resize', () => {
+    if (!active) return;
+    closeRowMenu(active, true);
+    layout(active);
+  });
+  document.addEventListener('pointerdown', event => {
+    const rowMenu = active?.rowMenu;
+    if (rowMenu && !rowMenu.menu.contains(event.target) && !rowMenu.trigger.contains(event.target)) {
+      closeRowMenu(active);
+    }
+  }, true);
   document.addEventListener('keydown', e => {
     if (!active || e.key !== 'Escape') return;
     e.preventDefault();
     e.stopPropagation();
-    if (!active.input && NARROW.matches && active.drawerOpen) {
+    if (active.rowMenu) closeRowMenu(active, true);
+    else if (!active.input && NARROW.matches && active.drawerOpen) {
       setSidebarOpen(active, false);
       active.drawer.focus();
     } else close();

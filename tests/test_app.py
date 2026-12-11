@@ -561,52 +561,161 @@ def test_attachment_validates_stream_before_sending(setup, chunks, headers, stat
         assert response.headers['content-length'] == '10'
 
 
+@pytest.mark.parametrize(('media_type', 'raster'), [
+    ('image/png', b'\x89PNG\r\n\x1a\n'),
+    ('image/jpeg', b'\xff\xd8\xff'),
+    ('image/gif', b'GIF89a'),
+    ('image/webp', b'RIFF\x04\x00\x00\x00WEBP'),
+])
+def test_thumbnail_proxies_same_account_with_fixed_dimensions(setup, media_type, raster):
+    """Fetch one generated raster and keep authenticated bytes out of caches."""
+    client, state, _ = setup
+    connect(client)
+    state['file_response'] = httpx.Response(200, content=raster, headers={'content-type': media_type})
+    path = '/Album/カメラ & %2e #1.png'
+    response = client.get('/thumbnail', params={'path': path, 'x': '8000', 'y': '8000'})
+    assert response.status_code == 200
+    assert response.content == raster
+    assert response.headers['content-type'] == media_type
+    assert response.headers['cache-control'] == 'no-store'
+    assert response.headers['cross-origin-resource-policy'] == 'same-origin'
+    assert response.headers['x-content-type-options'] == 'nosniff'
+    request = state['requests'][-1]
+    assert request.method == 'GET'
+    assert request.url.copy_with(query=None) == httpx.URL(NC + '/index.php/core/preview.png')
+    assert dict(request.url.params) == {
+        'file': path, 'x': '384', 'y': '256', 'a': '1',
+        'mode': 'fill', 'forceIcon': '0', 'mimeFallback': '0',
+    }
+    assert request.headers['accept-encoding'] == 'identity'
+    assert request.extensions['timeout']['read'] == 10
+    assert request.extensions['timeout']['connect'] == 5
+
+
+def test_thumbnail_requires_the_active_linked_mailbox_and_valid_path(setup):
+    """Reject unauthorized or invalid thumbnail requests before contacting Nextcloud."""
+    client, state, _ = setup
+    connect(client)
+    before = len(state['requests'])
+    params = {'path': '/photo.jpg'}
+    assert client.get('/thumbnail', params=params, headers={'Cookie': ''}).status_code == 401
+    assert client.get('/thumbnail', params=params, headers=BOB).status_code == 409
+    assert client.get('/thumbnail', params=params, headers={'Sec-Fetch-Site': 'cross-site'}).status_code == 403
+    for path in ('/', '/a/../secret', '//foreign.example/file', 'relative.jpg'):
+        assert client.get('/thumbnail', params={'path': path}).status_code == 400
+    assert len(state['requests']) == before
+
+
+@pytest.mark.parametrize(('upstream_status', 'media_type', 'body', 'expected_status'), [
+    (400, 'application/json', b'[]', 404),
+    (404, 'application/json', b'[]', 404),
+    (403, 'application/json', b'[]', 403),
+    (302, 'image/png', b'', 502),
+    (200, 'image/svg+xml', b'<svg/>', 404),
+    (200, 'image/png', b'<html>Unexpected login response</html>', 404),
+    (200, 'image/webp', b'RIFF\x04\x00\x00\x00WAVE', 404),
+])
+def test_thumbnail_falls_back_without_forwarding_untrusted_content(
+    setup, upstream_status, media_type, body, expected_status,
+):
+    """Leave no thumbnail when a preview is missing or malformed."""
+    client, state, _ = setup
+    connect(client)
+    state['file_response'] = httpx.Response(
+        upstream_status, content=body,
+        headers={'content-type': media_type, 'location': 'https://other.example/file'},
+    )
+    before = len(state['requests'])
+    response = client.get('/thumbnail', params={'path': '/file'})
+    assert response.status_code == expected_status
+    assert response.headers['content-type'] == 'application/json'
+    assert 'location' not in response.headers
+    assert len(state['requests']) == before + 1
+
+
+@pytest.mark.parametrize(('chunks', 'headers', 'status'), [
+    ([b'\x89PNG\r\n\x1a\n', b'body'], {}, 200),
+    ([b'\x89PNG\r\n\x1a\n', b'x' * (512 * 1024)], {}, 413),
+    ([], {'content-length': str(512 * 1024 + 1)}, 413),
+    ([b'compressed raster'], {'content-encoding': 'gzip'}, 502),
+])
+def test_thumbnail_bounds_unencoded_stream_and_closes_it(setup, chunks, headers, status):
+    """Check declared and actual image sizes before starting the downstream response."""
+    client, state, _ = setup
+    connect(client)
+    stream = FileChunks(chunks)
+    state['file_response'] = httpx.Response(200, headers={'content-type': 'image/png', **headers}, stream=stream)
+    response = client.get('/thumbnail', params={'path': '/large-photo.png'})
+    assert response.status_code == status
+    assert stream.closed
+    if status == 200:
+        assert response.content == b''.join(chunks)
+
+
 @pytest.mark.parametrize('setup', [100 * 1024 * 1024], indirect=True)
 @pytest.mark.parametrize('cancel', [False, True])
-def test_attachment_capacity_covers_response_send(setup, cancel):
+@pytest.mark.parametrize(('route', 'limit'), [('/attachment', 1), ('/thumbnail', 12)])
+def test_file_capacity_covers_response_send(setup, cancel, route, limit):
     """Keep the permit through the downstream send and release it on completion or cancellation."""
     client, state, _ = setup
     connect(client)
+    state['browse_upstream'] = lambda _request: httpx.Response(
+        200, content=b'\x89PNG\r\n\x1a\n', headers={'content-type': 'image/png'},
+    )
 
     async def verify():
-        """Run attachment requests concurrently against the same app instance."""
-        first_sending = asyncio.Event()
+        """Fill one route's capacity while the other routes remain usable."""
+        all_sending = asyncio.Event()
         finish_send = asyncio.Event()
+        sending = 0
 
-        async def hold_first_response(scope, receive, send):
-            """Pause the first attachment at the downstream body send."""
+        async def hold_responses(scope, receive, send):
+            """Pause marked requests at the downstream body send."""
+            hold = scope['query_string'].endswith(b'&hold=1')
+            paused = False
+
             async def gated_send(message):
                 """Wait for the test to release this connection."""
-                if message['type'] == 'http.response.body' and scope['query_string'].endswith(b'&hold=1'):
-                    first_sending.set()
+                nonlocal paused, sending
+                if hold and not paused and message['type'] == 'http.response.body':
+                    paused = True
+                    sending += 1
+                    if sending == limit:
+                        all_sending.set()
                     await finish_send.wait()
                 await send(message)
 
             await client.app(scope, receive, gated_send)
 
         async with httpx.AsyncClient(
-            base_url=ORIGIN, headers=ALICE, transport=httpx.ASGITransport(app=hold_first_response),
+            base_url=ORIGIN, headers=ALICE, transport=httpx.ASGITransport(app=hold_responses),
         ) as concurrent_client:
-            first = asyncio.create_task(concurrent_client.get('/attachment?path=/file&hold=1'))
+            held = [
+                asyncio.create_task(concurrent_client.get(route + '?path=/file&hold=1'))
+                for _ in range(limit)
+            ]
             try:
-                await asyncio.wait_for(first_sending.wait(), timeout=5)
+                await asyncio.wait_for(all_sending.wait(), timeout=5)
                 before = len(state['requests'])
-                busy = await concurrent_client.get('/attachment', params={'path': '/file'})
+                busy = await concurrent_client.get(route, params={'path': '/file'})
                 assert busy.status_code == 503
                 assert busy.headers['cache-control'] == 'no-store'
                 assert len(state['requests']) == before
                 assert (await concurrent_client.get('/status')).status_code == 200
-                assert (await concurrent_client.get('/download', params={'path': '/file'})).content == b'x' * 7
+                assert (await concurrent_client.get('/download', params={'path': '/file'})).status_code == 200
+                other_route = '/thumbnail' if route == '/attachment' else '/attachment'
+                assert (await concurrent_client.get(other_route, params={'path': '/file'})).status_code == 200
             finally:
                 if cancel:
-                    first.cancel()
+                    for task in held:
+                        task.cancel()
                 finish_send.set()
+                results = await asyncio.gather(*held, return_exceptions=True)
                 if cancel:
-                    with pytest.raises(asyncio.CancelledError):
-                        await first
+                    assert all(isinstance(result, asyncio.CancelledError) for result in results)
                 else:
-                    assert (await first).content == b'x' * 7
-            assert (await concurrent_client.get('/attachment', params={'path': '/file'})).content == b'x' * 7
+                    assert all(isinstance(result, httpx.Response) and result.status_code == 200 for result in results)
+            assert (await concurrent_client.get(route, params={'path': '/file'})).status_code == 200
 
     asyncio.run(verify())
 

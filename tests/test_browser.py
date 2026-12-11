@@ -1,4 +1,5 @@
 """Run Chromium integration tests with an offline SOGo host fixture."""
+from base64 import b64decode
 from pathlib import Path
 import json
 import os
@@ -31,13 +32,27 @@ md-sidenav.md-sidenav-left md-list-item.sg-selected { background-color: rgb(249,
 <a href="/Preferences" class="md-icon-button" aria-label="Preferences"><md-icon>settings</md-icon></a></md-toolbar>
 <md-content><md-list-item class="sg-selected">Inbox</md-list-item></md-content></md-sidenav>
 <main>Mail fixture</main><md-dialog id="mailEditor" style="display:none;width:900px;height:650px;position:relative;">
-<div class="sg-mail-editor-attachments"><input type="file" id="fileInput" nv-file-select="nv-file-select" uploader="editor.uploader"></div>
+<div class="sg-mail-editor-attachments"><input type="file" id="fileInput" nv-file-select="nv-file-select" uploader="editor.uploader" multiple></div>
 <div id="attached"></div></md-dialog>
 <script src="/fixture.js"></script><script src="/static/files.js"></script></body></html>'''
-FIXTURE = '''document.querySelector('#fileInput').addEventListener('change', e => {
-  document.querySelector('#attached').textContent = e.target.files[0].name + ':' + e.target.files[0].size;
+FIXTURE = '''const draft = document.querySelector('#mailEditor');
+function recordAttachment(file) {
+  const entry = document.createElement('div');
+  entry.textContent = file.name + ':' + file.size;
+  document.querySelector('#attached').append(entry);
+}
+draft.querySelector('#fileInput').addEventListener('change', e => {
+  recordAttachment(e.target.files[0]);
+  // SOGo's uploader replaces the multiple-file input after a native selection.
+  if (e.target.multiple) e.target.replaceWith(e.target.cloneNode());
+});
+draft.addEventListener('drop', e => {
+  if (draft.matches('[nv-file-drop][uploader]')) recordAttachment(e.dataTransfer.files[0]);
 });'''
 CSP = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self'"
+THUMBNAIL_PNG = b64decode(
+    'iVBORw0KGgoAAAANSUhEUgAAAAIAAAABCAYAAAD0In+KAAAADklEQVR4nGP4z8DwHwQBEPgD/U6VwW8AAAAASUVORK5CYII='
+)
 
 
 def fulfill_host(route: 'playwright.Route', path: str) -> bool:
@@ -109,13 +124,18 @@ def test_browser_workflow(share_failure: str):
         page.get_by_role('button',name='Connect Nextcloud').click()
         page.get_by_text('Open Nextcloud authorization').wait_for()
         # Mock poll completion (no actual remote authorization in this harness).
-        page.get_by_role('button',name='Documents').click(timeout=10000)
+        page.get_by_role('button', name='Documents', exact=True).click(timeout=10000)
         page.get_by_text('hello & world.txt', exact=True).wait_for()
         assert state['path'] == '/Documents'
+        more = page.get_by_role('button', name='More actions for hello & world.txt')
+        actions = page.get_by_role('menu', name='Actions for hello & world.txt')
+        more.click()
         with page.expect_download() as downloaded:
-            page.get_by_role('link',name='Download').click()
+            actions.get_by_role('menuitem', name='Download').click()
         assert downloaded.value.suggested_filename
-        page.get_by_role('button',name='Share link').click()
+        playwright.expect(actions).to_be_hidden()
+        more.click()
+        actions.get_by_role('menuitem', name='Share link').click()
         def fail_share_once(route):
             """Simulate a lost confirmation after the browser submits a share."""
             if share_failure == 'connection-reset':
@@ -132,14 +152,14 @@ def test_browser_workflow(share_failure: str):
         playwright.expect(page.locator('.sf-share input[type=text]')).to_have_value('https://cloud.example.test/s/share')
         assert state['share']['days'] == 7
         page.get_by_role('navigation', name='File path').get_by_role('button', name='All files').click()
-        playwright.expect(page.get_by_role('button',name='Documents')).to_have_count(1)
+        playwright.expect(page.get_by_role('button', name='Documents', exact=True)).to_have_count(1)
         page.get_by_role('button',name='Close').click()
         page.locator('#mailEditor').evaluate("el => el.style.display='block'")
         page.get_by_role('button',name='Attach from Files').click()
         picker = page.get_by_role('dialog', name='Attach from Nextcloud')
         playwright.expect(picker).to_be_visible()
         playwright.expect(picker.get_by_role('navigation', name='Files views')).to_have_count(0)
-        page.get_by_role('button',name='Documents').click()
+        page.get_by_role('button', name='Documents', exact=True).click()
         page.get_by_role('button',name='Attach',exact=True).click()
         playwright.expect(page.locator('#attached')).to_have_text('hello & world.txt:7')
         assert page.locator('.sf-picker').count() == 0
@@ -174,7 +194,12 @@ def sidebar_page():
     errors = []
     listings = {
         (None, '/'): [listing_item('/Documents', directory=True), listing_item('/root.txt')],
-        (None, '/Documents'): [listing_item('/Documents/Archive', directory=True), listing_item('/Documents/notes.txt')],
+        (None, '/Documents'): [
+            listing_item('/Documents/Archive', directory=True),
+            listing_item('/Documents/photo & layout.png'),
+            listing_item('/Documents/brief.pdf'),
+            listing_item('/Documents/notes.txt'),
+        ],
         (None, '/Documents/Archive'): [listing_item('/Documents/Archive/old.txt')],
         (None, '/Team Space'): [listing_item('/Team Space/team-notes.txt')],
         ('personal', '/'): [listing_item('/Documents', directory=True)],
@@ -222,6 +247,231 @@ def sidebar_page():
             assert not errors, errors
         finally:
             browser.close()
+
+
+def test_files_list_overflow_supports_keyboard_and_outside_dismissal(sidebar_page):
+    """Keep row actions accessible and preserve the Files workspace on dismissal."""
+    page, _ = sidebar_page
+    page.goto(BASE + '/Mail')
+    page.get_by_role('button', name='Files', exact=True).click()
+    workspace = page.get_by_role('region', name='Nextcloud files')
+    table = workspace.get_by_role('table')
+    file_row = table.get_by_role('row').filter(has_text='root.txt')
+    more = file_row.get_by_role('button', name='More actions for root.txt')
+    actions = workspace.get_by_role('menu', name='Actions for root.txt')
+
+    playwright.expect(more).to_have_attribute('aria-haspopup', 'menu')
+    playwright.expect(more).to_have_attribute('aria-expanded', 'false')
+    playwright.expect(file_row.get_by_role('link', name='Download')).to_have_count(0)
+    playwright.expect(file_row.get_by_role('button', name='Share link')).to_have_count(0)
+    more.press('Enter')
+
+    playwright.expect(more).to_have_attribute('aria-expanded', 'true')
+    download = actions.get_by_role('menuitem', name='Download')
+    share = actions.get_by_role('menuitem', name='Share link')
+    for action in (download, share):
+        icon = action.locator('svg')
+        playwright.expect(icon).to_be_visible()
+        playwright.expect(icon).to_have_attribute('aria-hidden', 'true')
+    playwright.expect(download).to_be_focused()
+    page.keyboard.press('ArrowDown')
+    playwright.expect(share).to_be_focused()
+    page.keyboard.press('Escape')
+    playwright.expect(actions).to_be_hidden()
+    playwright.expect(more).to_have_attribute('aria-expanded', 'false')
+    playwright.expect(more).to_be_focused()
+    playwright.expect(table).to_be_visible()
+
+    more.click()
+    playwright.expect(actions).to_be_visible()
+    file_row.get_by_text('root.txt', exact=True).click()
+    playwright.expect(actions).to_be_hidden()
+    playwright.expect(more).to_have_attribute('aria-expanded', 'false')
+
+    folder_more = table.get_by_role('button', name='More actions for Documents')
+    folder_more.click()
+    folder_actions = workspace.get_by_role('menu', name='Actions for Documents')
+    playwright.expect(folder_actions.get_by_role('menuitem')).to_have_text(['Share link'])
+
+
+def test_picker_list_uses_overflow_for_download_and_keeps_attach_direct(sidebar_page):
+    """Keep the original file attachable without opening the picker row menu."""
+    page, _ = sidebar_page
+    page.route(BASE + '/SOGo/files-api/attachment?*',
+               lambda route: route.fulfill(body=b'example', content_type='application/octet-stream'))
+    page.goto(BASE + '/Mail')
+    draft = page.locator('#mailEditor')
+    draft.evaluate("(draft) => draft.style.display = 'block'")
+    draft.get_by_role('button', name='Attach from Files').click()
+    picker = draft.get_by_role('dialog', name='Attach from Nextcloud')
+    table = picker.get_by_role('table')
+    row = table.get_by_role('row').filter(has_text='root.txt')
+    attach = row.get_by_role('button', name='Attach', exact=True)
+    more = row.get_by_role('button', name='More actions for root.txt')
+    actions = picker.get_by_role('menu', name='Actions for root.txt')
+
+    playwright.expect(attach).to_be_visible()
+    playwright.expect(row.get_by_role('link', name='Download')).to_have_count(0)
+    playwright.expect(table.get_by_role('button', name='More actions for Documents')).to_have_count(0)
+    more.click()
+    playwright.expect(actions.get_by_role('menuitem')).to_have_text(['Download'])
+    download = actions.get_by_role('menuitem', name='Download')
+    assert parse_qs(urlsplit(download.get_attribute('href')).query)['path'] == ['/root.txt']
+    page.keyboard.press('Escape')
+    playwright.expect(actions).to_be_hidden()
+    playwright.expect(picker).to_be_visible()
+    attach.click()
+
+    playwright.expect(picker).to_have_count(0)
+    playwright.expect(draft.locator('#attached > div')).to_have_text('root.txt:7')
+
+
+def test_files_gallery_switch_renders_thumbnails_without_reloading_the_folder(sidebar_page):
+    """Keep the current folder and its actions available in both layouts."""
+    page, queries = sidebar_page
+    requested_thumbnails = []
+    photo_path = '/Documents/photo & layout.png'
+    pdf_path = '/Documents/brief.pdf'
+
+    def serve_thumbnail(route: 'playwright.Route') -> None:
+        """Return a photo thumbnail and reject all other thumbnail requests."""
+        request = urlsplit(route.request.url)
+        path = parse_qs(request.query)['path'][0]
+        requested_thumbnails.append(path)
+        if path == photo_path:
+            route.fulfill(body=THUMBNAIL_PNG, content_type='image/png')
+        else:
+            route.fulfill(status=404)
+
+    page.route(BASE + '/SOGo/files-api/thumbnail?*', serve_thumbnail)
+    page.goto(BASE + '/Mail')
+    page.get_by_role('button', name='Files', exact=True).click()
+    workspace = page.get_by_role('region', name='Nextcloud files')
+    layout = workspace.get_by_role('group', name='File layout')
+    list_view = layout.get_by_role('button', name='List view')
+    gallery_view = layout.get_by_role('button', name='Gallery view')
+    table = workspace.get_by_role('table')
+    gallery = workspace.get_by_role('list', name='Files gallery')
+
+    table.get_by_role('button', name='Documents', exact=True).click()
+    playwright.expect(table.get_by_text('photo & layout.png', exact=True)).to_be_visible()
+    playwright.expect(list_view).to_have_attribute('aria-pressed', 'true')
+    playwright.expect(gallery_view).to_have_attribute('aria-pressed', 'false')
+    playwright.expect(gallery).to_have_count(0)
+    assert requested_thumbnails == []
+
+    gallery_view.press('Enter')
+
+    playwright.expect(gallery_view).to_be_focused()
+    playwright.expect(gallery_view).to_have_attribute('aria-pressed', 'true')
+    playwright.expect(list_view).to_have_attribute('aria-pressed', 'false')
+    playwright.expect(table).to_be_hidden()
+    cards = gallery.get_by_role('listitem')
+    playwright.expect(cards).to_have_count(4)
+    first, second = cards.nth(0).bounding_box(), cards.nth(1).bounding_box()
+    assert first['y'] == pytest.approx(second['y'], abs=1)
+    assert first['x'] + first['width'] <= second['x']
+    photo = gallery.get_by_role('listitem').filter(has_text='photo & layout.png')
+    image = photo.locator('img')
+    playwright.expect(image).to_be_visible()
+    playwright.expect(image).to_have_attribute('alt', '')
+    playwright.expect(image).to_have_attribute('loading', 'lazy')
+    playwright.expect(photo.locator('.sf-gallery-art svg')).to_be_hidden()
+    assert image.evaluate('(image) => image.naturalWidth') == 2
+
+    pdf = gallery.get_by_role('listitem').filter(has_text='brief.pdf')
+    playwright.expect(pdf.locator('img')).to_have_count(0)
+    playwright.expect(pdf.locator('.sf-gallery-art svg')).to_be_visible()
+    assert sorted(requested_thumbnails) == [pdf_path, photo_path]
+    for card, path in ((photo, photo_path), (pdf, pdf_path)):
+        download = card.get_by_role('link', name='Download')
+        playwright.expect(download).to_be_visible()
+        assert parse_qs(urlsplit(download.get_attribute('href')).query)['path'] == [path]
+        playwright.expect(card.get_by_role('button', name='Share link')).to_be_visible()
+    assert queries == [(None, '/', None), (None, '/Documents', None)]
+
+    gallery.get_by_role('button', name='Archive', exact=True).click()
+    playwright.expect(gallery.get_by_text('old.txt', exact=True)).to_be_visible()
+    playwright.expect(gallery_view).to_have_attribute('aria-pressed', 'true')
+    list_view.click()
+    playwright.expect(table.get_by_text('old.txt', exact=True)).to_be_visible()
+    playwright.expect(list_view).to_have_attribute('aria-pressed', 'true')
+    playwright.expect(gallery).to_be_hidden()
+    assert queries == [(None, '/', None), (None, '/Documents', None), (None, '/Documents/Archive', None)]
+
+
+def test_gallery_preference_survives_the_tags_index(sidebar_page):
+    """Use the Tags index normally and resume Gallery for tagged files."""
+    page, queries = sidebar_page
+    page.goto(BASE + '/Mail')
+    page.get_by_role('button', name='Files', exact=True).click()
+    workspace = page.get_by_role('region', name='Nextcloud files')
+    layout = workspace.get_by_role('group', name='File layout')
+    gallery_view = layout.get_by_role('button', name='Gallery view')
+    gallery = workspace.get_by_role('list', name='Files gallery')
+    gallery_view.click()
+    playwright.expect(gallery.get_by_text('root.txt', exact=True)).to_be_visible()
+
+    workspace.get_by_role('navigation', name='Files views').get_by_role('button', name='Tags', exact=True).click()
+    tag = workspace.get_by_role('button', name='Customer work', exact=True)
+    playwright.expect(tag).to_be_visible()
+    playwright.expect(layout).to_be_hidden()
+    playwright.expect(gallery).to_be_hidden()
+    tag.click()
+
+    playwright.expect(gallery.get_by_text('tagged.txt', exact=True)).to_be_visible()
+    playwright.expect(gallery_view).to_have_attribute('aria-pressed', 'true')
+    assert queries == [(None, '/', None), ('tags', '/', None), ('tags', '/', '42')]
+
+
+@pytest.mark.parametrize('native_drop', [True, False], ids=['native-drop', 'file-input'])
+def test_attachment_picker_gallery_attaches_original_file(sidebar_page, native_drop):
+    """Keep attaching original Gallery files to one draft in either uploader."""
+    page, queries = sidebar_page
+    original = b'fixture proof'
+    photo_path = '/Documents/photo & layout.png'
+
+    def serve_attachment(route: 'playwright.Route') -> None:
+        """Send the original bytes only for the selected file."""
+        assert parse_qs(urlsplit(route.request.url).query)['path'] == [photo_path]
+        route.fulfill(body=original, content_type='application/octet-stream')
+
+    page.route(BASE + '/SOGo/files-api/attachment?*', serve_attachment)
+    page.route(BASE + '/SOGo/files-api/thumbnail?*',
+               lambda route: route.fulfill(body=THUMBNAIL_PNG, content_type='image/png'))
+    page.goto(BASE + '/Mail')
+    draft = page.locator('#mailEditor')
+    draft.evaluate("""(draft, nativeDrop) => {
+      draft.style.display = 'block';
+      if (nativeDrop) {
+        draft.setAttribute('nv-file-drop', 'nv-file-drop');
+        draft.setAttribute('uploader', 'editor.uploader');
+      }
+    }""", native_drop)
+    draft.get_by_role('button', name='Attach from Files').click()
+    picker = draft.get_by_role('dialog', name='Attach from Nextcloud')
+    layout = picker.get_by_role('group', name='File layout')
+    list_view = layout.get_by_role('button', name='List view')
+    gallery_view = layout.get_by_role('button', name='Gallery view')
+    playwright.expect(list_view).to_have_attribute('aria-pressed', 'true')
+    gallery_view.click()
+    gallery = picker.get_by_role('list', name='Files gallery')
+    photo = gallery.get_by_role('listitem').filter(has_text='photo & layout.png')
+    expected = []
+    for selection in range(2):
+        if selection:
+            draft.get_by_role('button', name='Attach from Files').click()
+        playwright.expect(gallery.get_by_text('root.txt', exact=True)).to_be_visible()
+        playwright.expect(gallery_view).to_have_attribute('aria-pressed', 'true')
+        gallery.get_by_role('button', name='Documents', exact=True).click()
+        playwright.expect(photo.get_by_role('link', name='Download')).to_be_visible()
+        playwright.expect(photo.get_by_role('button', name='Share link')).to_have_count(0)
+        photo.get_by_role('button', name='Attach', exact=True).click()
+        expected.append(f'photo & layout.png:{len(original)}')
+        playwright.expect(picker).to_have_count(0)
+        playwright.expect(draft.locator('#attached > div')).to_have_text(expected)
+
+    assert queries == [(None, '/', None), (None, '/Documents', None)] * 2
 
 
 def test_files_replaces_settings_header_below_the_module_row(sidebar_page):
@@ -305,7 +555,7 @@ def test_files_sidebar_navigates_views(sidebar_page):
     personal = views.get_by_role('button', name='Personal files')
     personal.click()
     playwright.expect(personal).to_have_attribute('aria-current', 'page')
-    table.get_by_role('button', name='Documents').click()
+    table.get_by_role('button', name='Documents', exact=True).click()
     playwright.expect(table.get_by_text('personal.txt')).to_be_visible()
     assert queries[-1] == ('personal', '/Documents', None)
 
@@ -333,7 +583,7 @@ def test_files_sidebar_navigates_views(sidebar_page):
         assert queries[-1] == (view, '/', None)
 
     views.get_by_role('button', name='Team folders').click()
-    team_folder = table.get_by_role('button', name='Team Space')
+    team_folder = table.get_by_role('button', name='Team Space', exact=True)
     playwright.expect(team_folder).to_be_visible()
     assert queries[-1] == ('team-folders', '/', None)
     team_folder.click()
@@ -347,7 +597,8 @@ def test_files_sidebar_navigates_views(sidebar_page):
     tag.click()
     playwright.expect(table.get_by_text('tagged.txt')).to_be_visible()
     assert queries[-1] == ('tags', '/', '42')
-    download = table.get_by_role('link', name='Download')
+    table.get_by_role('button', name='More actions for tagged.txt').click()
+    download = page.get_by_role('menu', name='Actions for tagged.txt').get_by_role('menuitem', name='Download')
     assert parse_qs(urlsplit(download.get_attribute('href')).query)['path'] == ['/Documents/tagged.txt']
 
 

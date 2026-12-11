@@ -9,6 +9,13 @@ linked user when the Nextcloud Team folders app is enabled. Tags lists visible
 system tags. Shares lists existing incoming, outgoing, and public-link shares
 as file entries.
 
+Use **Gallery view** in the Files tab or attachment picker to browse the current
+folder as cards. Gallery shows thumbnails when Nextcloud can generate them, and
+uses file and folder icons for other entries. **List view** returns to the table
+in the same folder. In List view, use the three-dot menu beside an entry to
+download it or create a sharing link. **Attach** is available directly in the
+attachment picker.
+
 ## Authentication and account linking
 
 The browser calls `/SOGo/files-api/` on the SOGo origin. The native `0xHIGHFLYxSOGo` cookie is scoped to `/SOGo/`. On each Files API request the bridge sends only this cookie to `/SOGo/so/` on the listener configured by `SOGO_INTERNAL_ORIGIN`. It sets the WebObjects origin headers from `PUBLIC_ORIGIN`, the browser-facing HTTPS origin. It accepts a 302 only when the redirect resolves to a single full mailbox under `/SOGo/so/` on that public origin. The bridge never follows that redirect. The anonymous sign-in page does not authorize the API.
