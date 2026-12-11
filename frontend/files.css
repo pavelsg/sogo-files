@@ -29,6 +29,8 @@
   --sf-picker-toolbar-fg: #fff;
   --sf-picker-toolbar-height: 64px;
   --sf-picker-gutter: 16px;
+  --sf-picker-close-size: 40px;
+  --sf-picker-close-center: 28px;
   --sf-accent: var(--sf-picker-toolbar-bg);
   --sf-accent-text: var(--sf-picker-toolbar-fg);
   --sf-border: color-mix(in srgb, var(--sf-fg) 15%, var(--sf-bg));
@@ -74,7 +76,9 @@
   height: auto;
   max-height: none;
   flex-wrap: nowrap;
-  padding: 0 8px 0 var(--sf-picker-gutter);
+  padding-block: 0;
+  padding-inline-start: var(--sf-picker-gutter);
+  padding-inline-end: calc(var(--sf-picker-close-center) - var(--sf-picker-close-size) / 2);
   border-bottom: 0;
 }
 
@@ -90,15 +94,23 @@
   white-space: nowrap;
 }
 
-.sf-panel .sf-picker-close { flex: none; width: 40px; height: 40px; border-radius: 50%; }
+.sf-picker .sf-picker-toolbar .sf-picker-close {
+  flex: none;
+  width: var(--sf-picker-close-size);
+  height: var(--sf-picker-close-size);
+  margin: 0;
+  border-radius: 50%;
+}
 .sf-panel .sf-picker-close:hover { background: color-mix(in srgb, currentColor 14%, transparent); }
 .sf-picker > :is(.sf-controls, .sf-picker-location, .sf-status, .sf-body) {
   padding-inline: var(--sf-picker-gutter);
 }
+.sf-picker > .sf-controls:empty { display: none; }
 
 .sf-surface .sf-header { min-height: 64px; flex-wrap: nowrap; padding: 0 16px; }
 .sf-surface .sf-crumbs, .sf-surface .sf-controls, .sf-picker-location .sf-crumbs { padding: 0; border-bottom: 0; }
 .sf-picker-location { flex-wrap: nowrap; padding-block: 4px; }
+.sf-picker-location > .sf-icon-button { flex: none; }
 .sf-surface .sf-crumbs, .sf-picker-location .sf-crumbs {
   flex: 1;
   min-width: 0;
@@ -112,7 +124,7 @@
 .sf-crumbs .sf-button, .sf-current-crumb { flex: none; white-space: nowrap; }
 .sf-current-crumb { font-size: 16px; }
 
-.sf-panel .sf-button, .sf-attach {
+.sf-panel .sf-button {
   min-width: 0;
   margin: 0;
   text-transform: none;
@@ -165,7 +177,7 @@
 }
 
 .sf-icon { font-size: 21px; vertical-align: middle; margin-right: 6px; }
-.sf-nav.md-icon-button {
+.sf-nav.md-icon-button, .sf-attach.md-icon-button {
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -176,6 +188,9 @@
 }
 
 .sf-nextcloud-icon { width: 24px; height: 12px; flex: none; fill: currentColor; }
+.sf-attach.md-icon-button { margin-inline-end: 14px; }
+.sf-attach .sf-nextcloud-icon { color: var(--sf-attach-icon-color, inherit); }
+md-icon.sf-preferences-icon { display: grid; place-items: center; }
 .sf-nav[aria-current="page"] { opacity: .3; }
 
 .sf-material-icon {
@@ -292,6 +307,9 @@
 
 .sf-status { min-height: 34px; padding: 8px 20px; color: var(--sf-muted); overflow-wrap: anywhere; }
 .sf-error { color: #b71c1c; }
+.sf-account-settings { overflow-wrap: anywhere; }
+.sf-account-actions { display: flex; flex-wrap: wrap; align-items: center; }
+.sf-account-actions .md-button { white-space: normal; }
 .sf-body { overflow: auto; flex: 1; min-height: 0; padding: 0 20px 20px; }
 .sf-table { border-collapse: collapse; width: 100%; table-layout: auto; }
 
@@ -302,6 +320,16 @@
 }
 
 .sf-table th { font-size: 13px; font-weight: 500; color: var(--sf-muted); }
+.sf-panel .sf-table .sf-sort-heading {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  min-height: 28px;
+  padding: 2px 3px;
+  white-space: nowrap;
+}
+.sf-table th[aria-sort] .sf-sort-heading { color: var(--sf-fg); }
+.sf-sort-marker { min-width: 1ch; }
 .sf-table tr:hover td { background: #8080800a; }
 .sf-table td:first-child { width: 55%; overflow-wrap: anywhere; }
 .sf-table .sf-name { text-align: left; padding-left: 0; overflow-wrap: anywhere; }
@@ -467,8 +495,7 @@
   .sf-picker-location { padding-inline: 8px; }
   .sf-surface .sf-header { column-gap: 4px; }
   .sf-body { padding: 0 4px 12px; }
-  .sf-table td:nth-child(3), .sf-table th:nth-child(3) { display: none; }
-  .sf-table td { padding: 6px 3px; }
+  .sf-table th, .sf-table td { padding: 6px 3px; }
   .sf-panel .sf-button { padding: 7px; }
   .sf-panel .sf-gallery-folder { padding: 0; }
   .sf-gallery { gap: 10px; grid-template-columns: repeat(auto-fill, minmax(min(100%, 158px), 1fr)); }

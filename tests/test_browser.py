@@ -3,6 +3,7 @@ from base64 import b64decode
 from pathlib import Path
 import json
 import os
+import re
 import shutil
 from urllib.parse import urlsplit, parse_qs
 import pytest
@@ -32,7 +33,7 @@ md-sidenav.md-sidenav-left md-list-item.sg-selected { background-color: rgb(249,
 <a href="/Preferences" class="md-icon-button" aria-label="Preferences"><md-icon>settings</md-icon></a></md-toolbar>
 <md-content><md-list-item class="sg-selected">Inbox</md-list-item></md-content></md-sidenav>
 <main>Mail fixture</main><md-dialog id="mailEditor" style="display:none;width:900px;height:650px;position:relative;">
-<div class="sg-mail-editor-attachments"><input type="file" id="fileInput" nv-file-select="nv-file-select" uploader="editor.uploader" multiple></div>
+<div class="sg-mail-editor-attachments"><label for="fileInput"><md-icon style="color:rgb(106, 113, 121)">attach_file</md-icon></label><input type="file" id="fileInput" nv-file-select="nv-file-select" uploader="editor.uploader" multiple></div>
 <div id="attached"></div></md-dialog>
 <script src="/fixture.js"></script><script src="/static/files.js"></script></body></html>'''
 FIXTURE = '''const draft = document.querySelector('#mailEditor');
@@ -49,6 +50,72 @@ draft.querySelector('#fileInput').addEventListener('change', e => {
 draft.addEventListener('drop', e => {
   if (draft.matches('[nv-file-drop][uploader]')) recordAttachment(e.dataTransfer.files[0]);
 });'''
+PREFERENCES_TEMPLATE = '''
+<script type="text/ng-template" id="preferences.html">
+  <div id="left-sidenav"><md-content><md-list>
+    <md-list-item ui-sref="preferences.general">General</md-list-item>
+  </md-list></md-content></div>
+  <md-content ui-view="module"></md-content>
+</script>
+<div id="fixture-preferences"></div>
+<script src="/preferences-fixture.js"></script>
+'''
+PREFERENCES_FIXTURE = '''
+window.UserPreferencesPath = '/Preferences';
+const states = new Map([['preferences.general', {url: '/general'}]]);
+const directives = new Map();
+const stateProvider = {
+  state(name, definition) {
+    states.set(name, definition);
+    return this;
+  }
+};
+window.angular = {
+  module(name) {
+    if (name !== 'SOGo.PreferencesUI') throw new Error('Unexpected Preferences module');
+    return {
+      config([dependency, configure]) {
+        if (dependency !== '$stateProvider') throw new Error('Unexpected Preferences config dependency');
+        configure(stateProvider);
+        return this;
+      },
+      directive(name, factory) {
+        directives.set(name, factory);
+        return this;
+      }
+    };
+  }
+};
+document.addEventListener('DOMContentLoaded', () => {
+  const host = document.querySelector('#fixture-preferences');
+  host.innerHTML = document.getElementById('preferences.html').textContent;
+  const outlet = host.querySelector('[ui-view="module"]');
+  let destroy;
+  function renderModule() {
+    destroy?.();
+    destroy = null;
+    const path = location.hash.replace(/^#!?/, '');
+    const state = [...states.values()].find(candidate => candidate.url === path);
+    outlet.innerHTML = state?.views?.module?.template || '';
+    const element = outlet.querySelector('md-content[sf-nextcloud-preferences]');
+    if (!element) return;
+    const scope = {$on(event, listener) {
+      if (event === '$destroy') destroy = listener;
+    }};
+    directives.get('sfNextcloudPreferences')().link(scope, [element]);
+  }
+  host.addEventListener('click', event => {
+    const link = event.target.closest('[ui-sref]');
+    const state = states.get(link?.getAttribute('ui-sref'));
+    if (state) {
+      event.preventDefault();
+      location.hash = state.url;
+    }
+  });
+  window.addEventListener('hashchange', renderModule);
+  renderModule();
+});
+'''
 CSP = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self'"
 THUMBNAIL_PNG = b64decode(
     'iVBORw0KGgoAAAANSUhEUgAAAAIAAAABCAYAAAD0In+KAAAADklEQVR4nGP4z8DwHwQBEPgD/U6VwW8AAAAASUVORK5CYII='
@@ -72,9 +139,13 @@ def fulfill_host(route: 'playwright.Route', path: str) -> bool:
             document = document.replace(' disabled="disabled" tabindex="-1"', '')
             document = document.replace('href="/Preferences" class="md-icon-button"',
                                         'href="/Preferences" class="md-icon-button ng-hide"')
+            document = document.replace('<script src="/static/files.js"></script>',
+                                        PREFERENCES_TEMPLATE + '<script src="/static/files.js"></script>')
         route.fulfill(body=document, content_type='text/html', headers={'Content-Security-Policy': CSP})
     elif path == '/fixture.js':
         route.fulfill(body=FIXTURE, content_type='application/javascript')
+    elif path == '/preferences-fixture.js':
+        route.fulfill(body=PREFERENCES_FIXTURE, content_type='application/javascript')
     elif path in ('/static/files.js', '/static/files.css'):
         asset = FRONT / path.split('/')[-1]
         content_type = 'text/css' if asset.suffix == '.css' else 'application/javascript'
@@ -87,26 +158,21 @@ def fulfill_host(route: 'playwright.Route', path: str) -> bool:
 @pytest.mark.parametrize('share_failure', ['connection-reset', 'gateway-html'])
 def test_browser_workflow(share_failure: str):
     """Verify an uncertain share result, a successful share, and the draft handoff."""
-    state = {'connected': False, 'share': None, 'path': None}
+    state = {'share': None, 'path': None}
     errors = []
     with playwright.sync_playwright() as pw:
         browser = pw.chromium.launch(executable_path=CHROMIUM, args=['--no-sandbox'])
         page = browser.new_page(viewport={'width': 1200, 'height': 850})
         page.on('pageerror', lambda e: errors.append(str(e)))
         def route(r):
-            """Respond to browser calls for connection, download, sharing and attachments."""
+            """Respond to browser calls for download, sharing and attachments."""
             u = urlsplit(r.request.url)
             if fulfill_host(r, u.path):
                 return
             ep = u.path.removeprefix('/SOGo/files-api')
             path = parse_qs(u.query).get('path', ['/'])[0]
             if ep == '/status':
-                data = {'connected':state['connected'],'account':'alice','attachmentMaxBytes':1024}
-            elif ep == '/connect':
-                data = {'loginUrl':'https://cloud.example.test/login/v2/flow/123','expiresIn':30}
-            elif ep == '/connect/poll':
-                state['connected'] = True
-                data = {'connected':True}
+                data = {'connected': True, 'account': 'alice', 'attachmentMaxBytes': 1024}
             elif ep == '/list':
                 state['path'] = path
                 data = {'path':path,'items':([{'name':'Documents','path':'/Documents','type':'directory','size':None,'modified':None}] if path=='/' else [{'name':'hello & world.txt','path':'/Documents/hello & world.txt','type':'file','size':7,'modified':'Thu, 10 Dec 2026 10:00:00 GMT'}])}
@@ -121,9 +187,6 @@ def test_browser_workflow(share_failure: str):
         page.route(BASE+'/**', route)
         page.goto(BASE+'/')
         page.get_by_role('button',name='Files',exact=True).click()
-        page.get_by_role('button',name='Connect Nextcloud').click()
-        page.get_by_text('Open Nextcloud authorization').wait_for()
-        # Mock poll completion (no actual remote authorization in this harness).
         page.get_by_role('button', name='Documents', exact=True).click(timeout=10000)
         page.get_by_text('hello & world.txt', exact=True).wait_for()
         assert state['path'] == '/Documents'
@@ -153,7 +216,7 @@ def test_browser_workflow(share_failure: str):
         assert state['share']['days'] == 7
         page.get_by_role('navigation', name='File path').get_by_role('button', name='All files').click()
         playwright.expect(page.get_by_role('button', name='Documents', exact=True)).to_have_count(1)
-        page.get_by_role('button',name='Close').click()
+        page.get_by_role('button', name='Files', exact=True).click()
         page.locator('#mailEditor').evaluate("el => el.style.display='block'")
         page.get_by_role('button',name='Attach from Files').click()
         picker = page.get_by_role('dialog', name='Attach from Nextcloud')
@@ -248,6 +311,134 @@ def sidebar_page():
             assert not errors, errors
         finally:
             browser.close()
+
+
+def test_nextcloud_account_is_managed_in_sogo_preferences(sidebar_page):
+    """Follow the native settings link, cancel or complete grants, and disconnect the account."""
+    page, queries = sidebar_page
+    connected = False
+    authorized = False
+    actions = []
+
+    def account_route(route: 'playwright.Route') -> None:
+        """Serve the account state and simulate one cancelled and one received grant."""
+        nonlocal connected
+        endpoint = urlsplit(route.request.url).path.removeprefix('/SOGo/files-api')
+        if endpoint == '/status':
+            route.fulfill(json={'connected': connected, 'account': 'alice' if connected else None,
+                                'attachmentMaxBytes': 1024})
+            return
+        if endpoint not in ('/connect', '/connect/cancel', '/connect/poll', '/disconnect'):
+            route.fallback()
+            return
+        assert route.request.method == 'POST'
+        actions.append(endpoint)
+        if endpoint == '/connect':
+            data = {'loginUrl': 'https://cloud.example.test/login/v2/flow/123', 'expiresIn': 30}
+        elif endpoint == '/connect/cancel':
+            data = {'cancelled': True}
+        elif endpoint == '/connect/poll':
+            connected = authorized
+            data = {'connected': connected}
+        else:
+            connected = False
+            data = {'connected': False, 'revokedInNextcloud': False}
+        route.fulfill(json=data)
+
+    page.route(BASE + '/SOGo/files-api/**', account_route)
+    page.goto(BASE + '/Mail')
+    page.get_by_role('button', name='Files', exact=True).click()
+    workspace = page.get_by_role('region', name='Nextcloud files')
+    settings = workspace.get_by_role('link', name='Nextcloud settings')
+    playwright.expect(settings).to_be_visible()
+    playwright.expect(workspace.get_by_role('button', name='Connect Nextcloud')).to_have_count(0)
+    playwright.expect(workspace.get_by_role('button', name='Disconnect')).to_have_count(0)
+    assert queries == []
+    settings.click()
+
+    playwright.expect(page).to_have_url(re.compile(r'/Preferences#!?/nextcloud$'))
+    navigation = page.locator('#fixture-preferences #left-sidenav')
+    nextcloud = navigation.locator('[ui-sref="preferences.nextcloud"]')
+    playwright.expect(nextcloud).to_have_text('Nextcloud')
+    preferences = page.locator('md-content[sf-nextcloud-preferences]')
+    disconnected = preferences.get_by_text(re.compile(r'^No Nextcloud account connected\.?$'))
+    playwright.expect(disconnected).to_be_visible()
+    navigation.get_by_text('General').click()
+    playwright.expect(preferences).to_have_count(0)
+    nextcloud.click()
+    playwright.expect(disconnected).to_be_visible()
+
+    connect = preferences.get_by_role('button', name='Connect Nextcloud')
+    authorization = preferences.get_by_role('link', name='Open Nextcloud authorization')
+    connect.click()
+    playwright.expect(authorization).to_have_attribute('href', 'https://cloud.example.test/login/v2/flow/123')
+    playwright.expect(authorization).to_have_attribute('target', '_blank')
+    preferences.get_by_role('button', name='Cancel').click()
+    playwright.expect(connect).to_be_enabled()
+    playwright.expect(authorization).to_have_count(0)
+    assert [action for action in actions if action != '/connect/poll'] == ['/connect', '/connect/cancel']
+
+    authorized = True
+    connect.click()
+    playwright.expect(preferences.get_by_text('Connected as alice', exact=True)).to_be_visible(timeout=10000)
+    page.once('dialog', lambda dialog: dialog.accept())
+    preferences.get_by_role('button', name='Disconnect').click()
+    playwright.expect(disconnected).to_be_visible()
+    playwright.expect(preferences.get_by_text('Revoke the app password in Nextcloud security settings.',
+                                              exact=False)).to_be_visible()
+    playwright.expect(connect).to_be_enabled()
+    assert actions[actions.index('/connect/cancel') + 1:] == ['/connect', '/connect/poll', '/disconnect']
+
+
+def test_disconnected_picker_links_to_settings_without_leaving_the_draft(sidebar_page):
+    """Use a separate Preferences tab and refresh the connection in the same picker."""
+    page, queries = sidebar_page
+    connected = False
+
+    def serve_status(route: 'playwright.Route') -> None:
+        """Reflect an account linked from another browser tab."""
+        route.fulfill(json={'connected': connected, 'account': 'alice' if connected else None,
+                            'attachmentMaxBytes': 1024})
+
+    page.route(BASE + '/SOGo/files-api/status', serve_status)
+    page.goto(BASE + '/Mail')
+    draft = page.locator('#mailEditor')
+    draft.evaluate("""draft => {
+      window.UserPreferencesPath = '/Preferences';
+      document.querySelector('md-sidenav a[href="/Preferences"]').remove();
+      draft.style.display = 'block';
+      draft.dataset.state = 'preserved';
+    }""")
+    draft.get_by_role('button', name='Attach from Files').click()
+    picker = draft.get_by_role('dialog', name='Attach from Nextcloud')
+    settings = picker.get_by_role('link', name='Nextcloud settings')
+    refresh = picker.get_by_role('button', name='Refresh')
+    playwright.expect(settings).to_have_attribute('href', re.compile(r'/Preferences#!?/nextcloud$'))
+    playwright.expect(settings).to_have_attribute('target', '_blank')
+    playwright.expect(refresh).to_be_enabled()
+    playwright.expect(refresh).to_have_text('')
+    playwright.expect(refresh.locator('svg')).to_be_visible()
+    playwright.expect(picker.get_by_role('button', name='Connect Nextcloud')).to_have_count(0)
+    playwright.expect(picker.get_by_role('button', name='Disconnect')).to_have_count(0)
+    assert queries == []
+
+    connected = True
+    refresh.click()
+    playwright.expect(picker.get_by_role('table').get_by_text('root.txt')).to_be_visible()
+    switch = picker.get_by_role('group', name='File layout').bounding_box()
+    refresh_box = refresh.bounding_box()
+    assert refresh_box['x'] >= switch['x'] + switch['width']
+    assert refresh_box['y'] + refresh_box['height'] / 2 == pytest.approx(switch['y'] + switch['height'] / 2, abs=1)
+    playwright.expect(settings).to_have_count(0)
+    playwright.expect(picker.get_by_role('button', name='Disconnect')).to_have_count(0)
+
+    connected = False
+    refresh.click()
+    playwright.expect(settings).to_be_visible()
+    playwright.expect(picker.get_by_role('table')).to_have_count(0)
+    playwright.expect(draft).to_have_attribute('data-state', 'preserved')
+    playwright.expect(page).to_have_url(BASE + '/Mail')
+    assert queries == [(None, '/', None)]
 
 
 def test_files_list_overflow_supports_keyboard_and_outside_dismissal(sidebar_page):
@@ -349,7 +540,7 @@ def test_picker_list_places_download_and_attach_in_overflow(sidebar_page, over_l
 
 
 def test_attachment_picker_matches_native_composer_theme(sidebar_page):
-    """Use the host toolbar, surface, and border radius for the picker."""
+    """Match the native toolbar, dialog surface, and close icon placement."""
     page, _ = sidebar_page
     page.goto(BASE + '/Mail')
     draft = page.locator('#mailEditor')
@@ -362,9 +553,27 @@ def test_attachment_picker_matches_native_composer_theme(sidebar_page):
       toolbar.style.backgroundColor = 'rgb(54, 95, 106)';
       toolbar.style.color = 'rgb(248, 249, 250)';
       toolbar.style.minHeight = '56px';
+      const tools = document.createElement('div');
+      tools.className = 'md-toolbar-tools';
+      tools.style.cssText = 'display:flex;align-items:center;justify-content:flex-end;height:56px;padding-inline:16px 27px';
+      const nativeClose = document.createElement('button');
+      nativeClose.setAttribute('ng-click', 'editor.cancel()');
+      nativeClose.style.cssText = 'display:grid;place-items:center;width:40px;height:40px;margin-inline-end:-5px';
+      const nativeIcon = document.createElement('md-icon');
+      nativeIcon.style.cssText = 'width:24px;height:24px';
+      nativeClose.append(nativeIcon);
+      tools.append(nativeClose);
+      toolbar.append(tools);
       draft.prepend(toolbar);
     }""")
     trigger = draft.get_by_role('button', name='Attach from Files')
+    playwright.expect(trigger).to_have_text('')
+    playwright.expect(trigger).to_have_attribute('title', 'Attach from Files')
+    playwright.expect(trigger).to_have_attribute('aria-haspopup', 'dialog')
+    playwright.expect(trigger).to_have_css('margin-inline-end', '14px')
+    trigger_icon = trigger.locator('svg.sf-nextcloud-icon')
+    playwright.expect(trigger_icon).to_be_visible()
+    playwright.expect(trigger_icon).to_have_css('fill', 'rgb(106, 113, 121)')
     trigger.click()
     picker = draft.get_by_role('dialog', name='Attach from Nextcloud')
     header = picker.locator('md-toolbar')
@@ -378,6 +587,9 @@ def test_attachment_picker_matches_native_composer_theme(sidebar_page):
     playwright.expect(close).to_be_focused()
     playwright.expect(close.locator('svg')).to_be_visible()
     playwright.expect(close).to_have_text('')
+    native_box = draft.locator('[ng-click="editor.cancel()"] md-icon').bounding_box()
+    picker_box = close.locator('svg').bounding_box()
+    assert picker_box == pytest.approx(native_box, abs=1)
     close.click()
     playwright.expect(picker).to_have_count(0)
     playwright.expect(trigger).to_be_focused()
@@ -413,7 +625,7 @@ def test_list_double_click_opens_folder_row(sidebar_page, picker):
     pytest.param(False, True, id='list-debug-on'),
 ])
 def test_picker_double_click_attaches_file(sidebar_page, gallery, debug_notice):
-    """Attach the original file and show the handoff notice only when enabled."""
+    """Attach the original file and show the limit and handoff notice only in debug mode."""
     page, _ = sidebar_page
     requested_paths = []
 
@@ -437,6 +649,13 @@ def test_picker_double_click_attaches_file(sidebar_page, gallery, debug_notice):
         picker.get_by_role('button', name='Gallery view').click()
 
     file_name = picker.get_by_text('root.txt', exact=True)
+    playwright.expect(file_name).to_be_visible()
+    limit = picker.get_by_text('Attachment limit: 1.0 KiB per file', exact=True)
+    if debug_notice:
+        playwright.expect(limit).to_be_visible()
+    else:
+        playwright.expect(limit).to_have_count(0)
+        playwright.expect(picker.locator('.sf-controls')).to_be_hidden()
     file_name.click()
     playwright.expect(picker).to_be_visible()
     assert not requested_paths
@@ -450,6 +669,68 @@ def test_picker_double_click_attaches_file(sidebar_page, gallery, debug_notice):
     else:
         playwright.expect(notice).to_have_count(0)
     assert requested_paths == ['/root.txt']
+
+
+@pytest.mark.parametrize('picker', [False, True], ids=['files', 'picker'])
+def test_list_sorting_keeps_folders_first(sidebar_page, picker):
+    """Sort from all three List headings while preserving Gallery order and keyboard focus."""
+    page, queries = sidebar_page
+    entries = [
+        {**listing_item('/file10.txt'), 'size': 2, 'modified': '2026-12-12T10:00:00Z'},
+        {**listing_item('/Zoo', directory=True), 'modified': '2026-12-09T10:00:00Z'},
+        {**listing_item('/unknown.txt'), 'size': None, 'modified': 'unknown'},
+        {**listing_item('/alpha.txt'), 'size': 0, 'modified': '2026-12-10T10:00:00Z'},
+        {**listing_item('/Archive', directory=True), 'modified': '2026-12-11T10:00:00Z'},
+        {**listing_item('/file2.txt'), 'size': 1024, 'modified': '2026-12-08T10:00:00Z'},
+    ]
+
+    def serve_listing(route: 'playwright.Route') -> None:
+        """Return the same unsorted fixture for each layout."""
+        queries.append(parse_qs(urlsplit(route.request.url).query)['path'][0])
+        route.fulfill(json={'path': '/', 'items': entries})
+
+    page.route(BASE + '/SOGo/files-api/list?*', serve_listing)
+    page.set_viewport_size({'width': 390, 'height': 850})
+    page.goto(BASE + '/Mail')
+    if picker:
+        page.locator('#mailEditor').evaluate("draft => { draft.style.display = 'block'; draft.style.width = '370px'; }")
+        page.get_by_role('button', name='Attach from Files').click()
+        workspace = page.get_by_role('dialog', name='Attach from Nextcloud')
+    else:
+        page.get_by_role('button', name='Files', exact=True).click()
+        workspace = page.get_by_role('region', name='Nextcloud files')
+
+    table = workspace.get_by_role('table')
+    names = table.locator('tbody :is(.sf-name, .sf-filename)')
+    name_header = table.get_by_role('columnheader', name='Name')
+    playwright.expect(name_header).to_have_attribute('aria-sort', 'ascending')
+    playwright.expect(names).to_have_text(['Archive', 'Zoo', 'alpha.txt', 'file2.txt', 'file10.txt', 'unknown.txt'])
+    name_header.get_by_role('button').press('Enter')
+    playwright.expect(names).to_have_text(['Zoo', 'Archive', 'unknown.txt', 'file10.txt', 'file2.txt', 'alpha.txt'])
+
+    size_header = table.get_by_role('columnheader', name='Size')
+    size_header.get_by_role('button').click()
+    playwright.expect(names).to_have_text(['Archive', 'Zoo', 'alpha.txt', 'file10.txt', 'file2.txt', 'unknown.txt'])
+    size_header.get_by_role('button').click()
+    playwright.expect(names).to_have_text(['Archive', 'Zoo', 'file2.txt', 'file10.txt', 'alpha.txt', 'unknown.txt'])
+
+    date_header = table.get_by_role('columnheader', name='Modified')
+    date_heading = date_header.get_by_role('button')
+    date_heading.press('Enter')
+    playwright.expect(names).to_have_text(['Zoo', 'Archive', 'file2.txt', 'alpha.txt', 'file10.txt', 'unknown.txt'])
+    date_heading.press('Space')
+    playwright.expect(date_heading).to_be_focused()
+    playwright.expect(date_header).to_have_attribute('aria-sort', 'descending')
+    playwright.expect(table.locator('[aria-sort]')).to_have_count(1)
+    newest_first = ['Archive', 'Zoo', 'file10.txt', 'alpha.txt', 'file2.txt', 'unknown.txt']
+    playwright.expect(names).to_have_text(newest_first)
+
+    workspace.get_by_role('button', name='Gallery view').click()
+    playwright.expect(date_heading).to_have_count(0)
+    playwright.expect(workspace.locator('.sf-gallery-name')).to_have_text([entry['name'] for entry in entries])
+    workspace.get_by_role('button', name='List view').click()
+    playwright.expect(names).to_have_text(newest_first)
+    assert queries == ['/']
 
 
 def test_files_gallery_switch_renders_thumbnails_without_reloading_the_folder(sidebar_page):
@@ -640,7 +921,8 @@ def test_files_replaces_settings_header_below_the_module_row(sidebar_page):
     button_row = page.locator('.sg-toolbar-group-last').bounding_box()
     assert workspace.bounding_box()['y'] == button_row['y'] + button_row['height']
 
-    workspace.get_by_role('button', name='Close').click()
+    playwright.expect(workspace.get_by_role('button', name='Close')).to_have_count(0)
+    files_tab.click()
     playwright.expect(native_sidebar).not_to_have_attribute('inert', '')
     playwright.expect(workspace).to_have_count(0)
 

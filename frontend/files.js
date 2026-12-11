@@ -17,6 +17,7 @@
   const NAV = '.sg-toolbar-group-last';
   const NATIVE_MODULE_PATH = /\/(?:Mail|Contacts|Calendar)\/?$/;
   const INPUT = '#mailEditor input#fileInput[type="file"]';
+  const PREFERENCES_SECTION = 'nextcloud';
   const NARROW = window.matchMedia('(max-width: 760px)');
   const THUMBNAIL_EXTENSIONS = /\.(?:avif|bmp|gif|heic|heif|jpe?g|png|tiff?|webp|pdf|docx?|od[ptsg]|pptx?|xlsx?|mp4|mov|webm)$/i;
   const VIEWS = {
@@ -25,6 +26,12 @@
     'team-folders': 'Team folders', tags: 'Tags', 'folder-tree': 'Folder tree'
   };
   const layoutPreferences = {workspace: 'list', picker: 'list'};
+  const fileNames = new Intl.Collator(undefined, {numeric: true, sensitivity: 'base'});
+  const listColumns = {
+    name: {label: 'Name'},
+    size: {label: 'Size', value: item => item.size},
+    modified: {label: 'Modified', value: item => Date.parse(item.modified)}
+  };
   let active = null;
 
   function el(tag, text, cls) {
@@ -91,6 +98,15 @@
     return node;
   }
 
+  /** Create an icon button using the Nextcloud mark and an accessible label. */
+  function nextcloudButton(label, fn, cls) {
+    const node = button(undefined, fn, `md-icon-button ${cls}`);
+    node.setAttribute('aria-label', label);
+    node.title = label;
+    node.append(svgIcon(NEXTCLOUD_MARK, '0 0 256 128', 'sf-nextcloud-icon'));
+    return node;
+  }
+
   function url(endpoint, path) {
     return API + endpoint + (path === undefined ? '' : '?' + new URLSearchParams({path}));
   }
@@ -131,8 +147,13 @@
   function valid(s) { return active === s && s.root.isConnected; }
   function tell(s, message, error = false) {
     if (!valid(s)) return;
-    s.status.textContent = message;
-    s.status.classList.toggle('sf-error', error);
+    setStatus(s.status, message, error);
+  }
+
+  /** Show a status message in Files or in account settings. */
+  function setStatus(status, message, error = false) {
+    status.textContent = message;
+    status.classList.toggle('sf-error', error);
   }
   /** Close Files and return focus to the control that opened it. */
   function close() {
@@ -222,6 +243,28 @@
       [toolbar, 'minHeight', '--sf-picker-toolbar-height'],
       [tools, 'paddingInlineStart', '--sf-picker-gutter']
     ]);
+    alignPickerClose(root, tools);
+  }
+
+  /** Match the native close glyph's inset when it fits inside the composer. */
+  function alignPickerClose(root, tools) {
+    const icon = tools?.querySelector('[ng-click="editor.cancel()"] md-icon');
+    const toolbarBox = tools?.getBoundingClientRect();
+    const iconBox = icon?.getBoundingClientRect();
+    const token = '--sf-picker-close-center';
+    if (toolbarBox?.width && iconBox?.width) {
+      const center = iconBox.x + iconBox.width / 2;
+      const fromEnd = getComputedStyle(tools).direction === 'rtl'
+        ? center - toolbarBox.left : toolbarBox.right - center;
+      // The composer may be scaled during its opening animation.
+      const inset = fromEnd * tools.clientWidth / toolbarBox.width;
+      const hitRadius = parseFloat(getComputedStyle(root).getPropertyValue('--sf-picker-close-size')) / 2;
+      if (inset >= hitRadius && inset <= tools.clientWidth / 2) {
+        root.style.setProperty(token, `${inset}px`);
+        return;
+      }
+    }
+    root.style.removeProperty(token);
   }
 
   /** Read the active SOGo theme and user identity from its native sidebar. */
@@ -278,7 +321,7 @@
     const title = el('h2', input ? 'Attach from Files' : 'Files');
     title.tabIndex = -1;
     const account = el('span', '', 'sf-account');
-    const closeButton = input ? iconButton('Close', 'close', close, 'sf-picker-close') : button('Close', close);
+    const closePicker = input ? iconButton('Close', 'close', close, 'sf-picker-close') : null;
     const controls = el('div', undefined, 'sf-controls');
     const crumbs = el('nav', undefined, 'sf-crumbs');
     crumbs.setAttribute('aria-label', 'File path');
@@ -291,17 +334,18 @@
     const layoutContext = input ? 'picker' : 'workspace';
     const s = {
       root, trigger, input, account, controls, crumbs, status, body, shareBox,
-      path: '/', view: 'all', tag: null, seq: 0, busy: false, limit: 0, flow: 0, connected: false,
-      layoutContext, itemLayout: layoutPreferences[layoutContext], items: null
+      path: '/', view: 'all', tag: null, seq: 0, busy: false, limit: 0, connected: false,
+      layoutContext, itemLayout: layoutPreferences[layoutContext], items: null, listSort: null
     };
     body.addEventListener('scroll', () => closeRowMenu(s, true));
     s.layoutSwitch = createLayoutSwitch(s);
-    if (input) {
-      header.append(title, account, closeButton);
+    if (closePicker) {
+      header.append(title, account, closePicker);
       const toolbar = el('md-toolbar', undefined, 'sf-picker-toolbar');
       toolbar.append(header);
       const locationBar = el('div', undefined, 'sf-picker-location');
-      locationBar.append(crumbs, s.layoutSwitch);
+      const refreshButton = iconButton('Refresh', 'refresh', () => refresh(s));
+      locationBar.append(crumbs, s.layoutSwitch, refreshButton);
       root.append(toolbar, controls, locationBar, status, shareBox, body);
     } else {
       const surface = el('div', undefined, 'sf-surface');
@@ -311,7 +355,7 @@
       s.drawer = drawer;
       composeSidebar(s);
       title.classList.add('sf-screen-reader');
-      header.append(drawer, crumbs, s.layoutSwitch, controls, closeButton);
+      header.append(drawer, crumbs, s.layoutSwitch, controls);
       surface.append(header, status, shareBox, body);
       root.append(title, s.sidebar, surface);
       breadcrumbs(s);
@@ -324,7 +368,7 @@
     trigger.setAttribute('aria-expanded', 'true');
     if (!input) activateWorkspace(s);
     layout(s);
-    (input ? closeButton : title).focus();
+    (closePicker ?? title).focus();
     refresh(s);
   }
 
@@ -514,11 +558,38 @@
     if (!s.tree.hidden) loadTree(s, s.tree, '/');
   }
 
-  /** Load the connection and show either browsing or authorization controls. */
+  /** Link to Nextcloud settings using the Preferences path supplied by SOGo. */
+  function connectionSettingsLink(s) {
+    const nativeLink = document.querySelector('md-sidenav a.md-icon-button[href*="/Preferences"]');
+    for (const candidate of [window.UserPreferencesPath, nativeLink?.href]) {
+      if (typeof candidate !== 'string' || !candidate) continue;
+      let destination;
+      try { destination = new URL(candidate, document.baseURI); } catch (_) { continue; }
+      if (destination.origin !== location.origin || !/\/Preferences\/?$/.test(destination.pathname)) continue;
+      destination.hash = `!/${PREFERENCES_SECTION}`;
+      const link = el('a', 'Nextcloud settings', 'md-button sf-button sf-primary');
+      link.href = destination.href;
+      if (s.input) {
+        // Keep the draft open while authorization runs in Preferences.
+        link.target = '_blank';
+        link.rel = 'noopener noreferrer';
+      } else {
+        link.addEventListener('click', event => {
+          if (!event.metaKey && !event.ctrlKey && !event.shiftKey && !event.altKey) close();
+        });
+      }
+      return link;
+    }
+    return null;
+  }
+
+  /** Load the connection and show either file browsing or a link to account settings. */
   async function refresh(s) {
     closeRowMenu(s);
     const version = ++s.seq;
     s.listRequest?.abort();
+    s.listRequest = null;
+    s.body.removeAttribute('aria-busy');
     s.layoutSwitch.hidden = true;
     tell(s, 'Checking connection…');
     try {
@@ -537,63 +608,146 @@
         for (const control of s.views.querySelectorAll('button')) control.disabled = !s.connected;
       }
       if (!st.connected) {
-        tell(s, 'Connect your Nextcloud account to browse files.');
-        s.controls.append(button('Connect Nextcloud', () => connect(s), 'sf-primary'));
+        tell(s, s.input
+          ? 'Connect Nextcloud in Preferences, then refresh here.'
+          : 'Connect your account in SOGo Preferences under Nextcloud.');
+        const settings = connectionSettingsLink(s);
+        if (settings) s.controls.append(settings);
         return;
       }
-      const reload = () => { resetTree(s); browse(s); };
-      const refreshButton = s.input ? button('Refresh', reload) : iconButton('Refresh', 'refresh', reload);
-      s.controls.append(refreshButton, button('Disconnect', () => disconnect(s)));
-      if (s.input) s.controls.append(el('span', `Attachment limit: ${size(s.limit)} per file`, 'sf-muted'));
+      if (!s.input) s.controls.append(iconButton('Refresh', 'refresh', () => refresh(s)));
+      else if (s.attachmentDebugNotice) {
+        s.controls.append(el('span', `Attachment limit: ${size(s.limit)} per file`, 'sf-muted'));
+      }
       await browse(s);
     } catch (e) {
       if (valid(s) && version === s.seq) tell(s, e.message, true);
     }
   }
-  /** Disconnect the Nextcloud account and reset the Files view after success. */
-  async function disconnect(s) {
-    if (!confirm('Disconnect this Nextcloud account?')) return;
+  /** Load the current account and show the available action in Preferences. */
+  async function refreshConnection(s, notice = '', error = false) {
+    if (s.signal.aborted) return;
+    s.controls.replaceChildren();
+    setStatus(s.status, 'Checking connection…');
     try {
-      ++s.flow;
-      const result = await call('/disconnect', 'POST');
-      if (valid(s)) {
-        s.connected = false;
-        s.path = '/';
-        s.view = 'all';
-        s.tag = null;
-        breadcrumbs(s);
-        updateSelection(s);
-        await refresh(s);
-        if (result.revokedInNextcloud === false) {
-          tell(s, 'Disconnected. Revoke the app password in Nextcloud security settings.', true);
-        }
-      }
-    } catch (e) { tell(s, e.message, true); }
-  }
-  async function connect(s) {
-    if (!valid(s) || s.busy) return;
-    s.busy = true;
-    const flow = ++s.flow;
-    try {
-      const info = await call('/connect', 'POST');
-      if (!valid(s) || s.flow !== flow) return;
-      s.controls.replaceChildren();
-      const a = el('a', 'Open Nextcloud authorization', 'md-button sf-button sf-primary');
-      a.href = info.loginUrl; a.target = '_blank'; a.rel = 'noopener noreferrer';
-      s.controls.append(a, button('Cancel', async () => { ++s.flow; s.busy = false; try { await call('/connect/cancel', 'POST'); } catch (e) { tell(s, e.message, true); return; } await refresh(s); }));
-      tell(s, 'Open the authorization page, grant access, then return here.');
-      const deadline = Date.now() + info.expiresIn * 1000;
-      while (valid(s) && flow === s.flow && Date.now() < deadline) {
-        await new Promise(resolve => setTimeout(resolve, 2500));
-        if (!valid(s) || flow !== s.flow) return;
-        const response = await call('/connect/poll', 'POST');
-        if (response.connected) { await refresh(s); return; }
-      }
-      if (valid(s) && flow === s.flow) { await refresh(s); tell(s, 'Authorization timed out. Connect again.', true); }
+      const result = await call('/status', 'GET', undefined, s.signal);
+      if (s.signal.aborted) return;
+      setStatus(s.status, result.connected ? `Connected as ${result.account}` : 'No Nextcloud account connected.');
+      setStatus(s.notice, notice, error);
+      s.controls.append(result.connected
+        ? button('Disconnect', event => disconnect(s, event.currentTarget))
+        : button('Connect Nextcloud', event => connect(s, event.currentTarget), 'md-raised md-primary'));
     } catch (e) {
-      if (valid(s) && flow === s.flow) { await refresh(s); tell(s, e.message, true); }
-    } finally { if (flow === s.flow) s.busy = false; }
+      if (s.signal.aborted) return;
+      setStatus(s.status, e.message, true);
+      setStatus(s.notice, notice, error);
+      s.controls.append(button('Retry', () => refreshConnection(s, notice, error)));
+    }
   }
+
+  /** Remove the mailbox's Nextcloud connection after confirmation. */
+  async function disconnect(s, trigger) {
+    if (!confirm('Disconnect this Nextcloud account?')) return;
+    trigger.disabled = true;
+    setStatus(s.notice, '');
+    try {
+      const result = await call('/disconnect', 'POST', undefined, s.signal);
+      const warning = result.revokedInNextcloud === false;
+      await refreshConnection(s, warning ? 'Disconnected. Revoke the app password in Nextcloud security settings.' : '', warning);
+    } catch (e) {
+      if (s.signal.aborted) return;
+      trigger.disabled = false;
+      setStatus(s.notice, e.message, true);
+    }
+  }
+
+  /** Cancel a pending grant and read the connection state again. */
+  async function cancelConnection(s) {
+    ++s.flow;
+    s.controls.replaceChildren();
+    try {
+      await call('/connect/cancel', 'POST', undefined, s.signal);
+      await refreshConnection(s);
+    } catch (e) { await refreshConnection(s, e.message, true); }
+  }
+
+  /** Start Nextcloud authorization and poll while its Preferences view is open. */
+  async function connect(s, trigger) {
+    trigger.disabled = true;
+    setStatus(s.notice, '');
+    const flow = ++s.flow;
+    const current = () => !s.signal.aborted && flow === s.flow;
+    try {
+      const info = await call('/connect', 'POST', undefined, s.signal);
+      if (!current()) return;
+      const a = el('a', 'Open Nextcloud authorization', 'md-button md-raised md-primary');
+      a.href = info.loginUrl; a.target = '_blank'; a.rel = 'noopener noreferrer';
+      s.controls.replaceChildren(a, button('Cancel', () => cancelConnection(s)));
+      setStatus(s.notice, 'Open the authorization page, grant access, then return here.');
+      const deadline = Date.now() + info.expiresIn * 1000;
+      while (current() && Date.now() < deadline) {
+        await new Promise(resolve => setTimeout(resolve, Math.min(2500, Math.max(0, deadline - Date.now()))));
+        if (!current()) return;
+        const response = await call('/connect/poll', 'POST', undefined, s.signal);
+        if (!current()) return;
+        if (response.connected) { await refreshConnection(s); return; }
+      }
+      if (current()) await refreshConnection(s, 'Authorization timed out. Connect again.', true);
+    } catch (e) {
+      if (current()) await refreshConnection(s, e.message, true);
+    }
+  }
+
+  /** Register the Nextcloud route and use SOGo's native Preferences sidebar navigation. */
+  function registerPreferences() {
+    const source = document.querySelector('script#preferences\\.html[type="text/ng-template"]');
+    if (!source || !window.angular?.module) return;
+    const template = document.createElement('template');
+    template.innerHTML = source.textContent;
+    const list = template.content.querySelector('#left-sidenav > md-content > md-list');
+    if (!list?.querySelector('[ui-sref="preferences.general"]')) return;
+
+    let app;
+    try { app = window.angular.module('SOGo.PreferencesUI'); } catch (_) { return; }
+    app.config(['$stateProvider', provider => {
+      provider.state(`preferences.${PREFERENCES_SECTION}`, {
+        url: `/${PREFERENCES_SECTION}`,
+        views: {module: {template: '<md-content class="md-padding sf-account-settings" sf-nextcloud-preferences></md-content>'}}
+      });
+    }]);
+    app.directive('sfNextcloudPreferences', () => ({restrict: 'A', link: mountConnectionSettings}));
+
+    const entry = el('md-list-item');
+    entry.setAttribute('ng-click', "app.go('nextcloud', preferencesForm)");
+    entry.setAttribute('ng-disabled', 'preferencesForm.$invalid');
+    entry.setAttribute('ui-sref', `preferences.${PREFERENCES_SECTION}`);
+    entry.setAttribute('ui-sref-active', 'md-default-theme md-background md-bg md-hue-1');
+    const icon = el('md-icon', undefined, 'sf-preferences-icon');
+    icon.append(svgIcon(NEXTCLOUD_MARK, '0 0 256 128', 'sf-nextcloud-icon'));
+    entry.append(icon, el('p', 'Nextcloud', 'sg-item-name'));
+    list.append(entry);
+    // The additional script runs before Angular compiles this native template.
+    source.textContent = template.innerHTML;
+  }
+
+  /** Mount account actions in the routed view and release requests when it closes. */
+  function mountConnectionSettings(scope, element) {
+    const root = element[0];
+    const title = el('h2', 'Nextcloud', 'md-title');
+    title.id = 'sf-nextcloud-heading';
+    root.setAttribute('role', 'region');
+    root.setAttribute('aria-labelledby', title.id);
+    const status = el('p');
+    status.setAttribute('role', 'status');
+    const controls = el('div', undefined, 'sf-account-actions');
+    const notice = el('div');
+    notice.setAttribute('role', 'status');
+    root.append(title, status, controls, notice);
+    const requests = new AbortController();
+    scope.$on('$destroy', () => requests.abort());
+    refreshConnection({status, controls, notice, signal: requests.signal, flow: 0});
+  }
+
   /** Render the current view and ancestry with only usable ancestors as links. */
   function breadcrumbs(s) {
     const rootLabel = VIEWS[s.view];
@@ -870,14 +1024,34 @@
     return trigger;
   }
 
-  /** Build the standard Files table with size, date, and actions columns. */
+  /** Order folders and files separately, with unknown sizes and dates last in each group. */
+  function sortListRows(entries, {column, direction}) {
+    const multiplier = direction === 'ascending' ? 1 : -1;
+    const ranked = entries.map(({item, row}) => ({item, row, value: column.value?.(item)}));
+    ranked.sort((left, right) => {
+      const byType = Number(left.item.type !== 'directory') - Number(right.item.type !== 'directory');
+      if (byType) return byType;
+
+      if (column.value) {
+        const leftKnown = Number.isFinite(left.value);
+        const rightKnown = Number.isFinite(right.value);
+        if (leftKnown !== rightKnown) return leftKnown ? -1 : 1;
+        if (leftKnown && left.value !== right.value) return multiplier * (left.value - right.value);
+      }
+
+      const byName = fileNames.compare(left.item.name, right.item.name);
+      return column === listColumns.name ? multiplier * byName : byName;
+    });
+    return ranked.map(({row}) => row);
+  }
+
+  /** Build a Files table with keyboard accessible sorting in the column headings. */
   function renderTable(s, items) {
     const table = el('table', undefined, 'sf-table');
-    const head = el('thead'); const tr = el('tr');
-    for (const name of ['Name', 'Size', 'Modified', 'Actions']) tr.append(el('th', name));
-    head.append(tr); table.append(head);
+    const head = el('thead');
+    const tr = el('tr');
     const rows = el('tbody');
-    for (const item of items) {
+    const entries = items.map(item => {
       const row = el('tr'); const name = el('td');
       const dir = item.type === 'directory';
       const icon = el('span', dir ? 'folder' : 'insert_drive_file', 'material-icons sf-icon');
@@ -894,9 +1068,49 @@
       const actions = el('td', undefined, 'sf-actions');
       if (!s.input || !dir) actions.append(rowMenuButton(s, item));
       row.append(name, el('td', size(item.size)), el('td', humanDate(item.modified)), actions);
-      rows.append(row);
+      return {item, row};
+    });
+
+    let sort = s.listSort ?? (s.view === 'recent'
+      ? {column: listColumns.modified, direction: 'descending'}
+      : {column: listColumns.name, direction: 'ascending'});
+    const headings = Object.values(listColumns).map(column => {
+      const cell = el('th');
+      cell.scope = 'col';
+      const marker = el('span', '', 'sf-sort-marker');
+      marker.setAttribute('aria-hidden', 'true');
+      const control = button(column.label, () => {
+        closeRowMenu(s);
+        const direction = sort.column === column && sort.direction === 'ascending' ? 'descending' : 'ascending';
+        sort = {column, direction};
+        s.listSort = sort;
+        applySort();
+      }, 'sf-sort-heading');
+      control.append(marker);
+      cell.append(control);
+      tr.append(cell);
+      return {column, cell, marker};
+    });
+
+    /** Reorder the existing rows so focus stays on the heading used to sort. */
+    function applySort() {
+      for (const {column, cell, marker} of headings) {
+        const selected = sort.column === column;
+        if (selected) cell.setAttribute('aria-sort', sort.direction);
+        else cell.removeAttribute('aria-sort');
+        marker.textContent = selected ? (sort.direction === 'ascending' ? '↑' : '↓') : '';
+      }
+      const fragment = document.createDocumentFragment();
+      for (const row of sortListRows(entries, sort)) fragment.append(row);
+      rows.append(fragment);
     }
-    table.append(rows);
+
+    const actions = el('th', 'Actions');
+    actions.scope = 'col';
+    tr.append(actions);
+    head.append(tr);
+    table.append(head, rows);
+    applySort();
     return table;
   }
 
@@ -1091,11 +1305,8 @@
     if (active && (!active.root.isConnected || !active.trigger.isConnected || (active.input && !active.input.isConnected))) close();
     for (const nav of document.querySelectorAll(NAV)) {
       if (nav.querySelector('.sf-nav')) continue;
-      const b = button(undefined, () => open(b), 'md-icon-button sf-nav');
-      b.setAttribute('aria-label', 'Files');
+      const b = nextcloudButton('Files', () => open(b), 'sf-nav');
       b.setAttribute('aria-expanded', 'false');
-      b.title = 'Files';
-      b.append(svgIcon(NEXTCLOUD_MARK, '0 0 256 128', 'sf-nextcloud-icon'));
       // Place after the mail icon when available; fallback to beginning of group.
       const mail = [...nav.children].find(n => n.querySelector('md-icon')?.textContent.trim() === 'email');
       if (mail) mail.after(b); else nav.prepend(b);
@@ -1103,12 +1314,15 @@
     for (const input of document.querySelectorAll(INPUT)) {
       const parent = input.parentElement;
       if (parent.querySelector('.sf-attach')) continue;
-      const b = button('Attach from Files', () => {
+      const b = nextcloudButton('Attach from Files', () => {
         // SOGo can render a fresh input while leaving this toolbar in place.
         const currentInput = parent.querySelector(INPUT);
         if (currentInput) open(b, currentInput);
       }, 'sf-attach');
       b.setAttribute('aria-expanded', 'false');
+      b.setAttribute('aria-haspopup', 'dialog');
+      const paperclip = parent.querySelector('label[for="fileInput"] md-icon');
+      sampleTheme(b, [[paperclip, 'color', '--sf-attach-icon-color']]);
       parent.append(b);
     }
   }
@@ -1117,6 +1331,7 @@
   const observer = new MutationObserver(() => {
     if (!scheduled) { scheduled = true; requestAnimationFrame(() => { scheduled = false; inject(); }); }
   });
+  registerPreferences();
   function start() { observer.observe(document.body, {childList:true, subtree:true}); inject(); }
   if (document.body) start(); else document.addEventListener('DOMContentLoaded', start, {once:true});
   window.addEventListener('resize', () => {

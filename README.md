@@ -19,6 +19,13 @@ a file in either view to attach it to the draft.
 
 ## Authentication and account linking
 
+Open **SOGo Preferences → Nextcloud** to see the linked account, connect with
+Nextcloud Login Flow v2, or disconnect. If you open settings from the attachment
+picker, Preferences opens in another tab. Return to the draft and refresh the
+picker after connecting. After upgrading SOGo, check that the Nextcloud section
+opens directly and from the Preferences sidebar, and verify connect and
+disconnect with a test account.
+
 The browser calls `/SOGo/files-api/` on the SOGo origin. The native `0xHIGHFLYxSOGo` cookie is scoped to `/SOGo/`. On each Files API request the bridge sends only this cookie to `/SOGo/so/` on the listener configured by `SOGO_INTERNAL_ORIGIN`. It sets the WebObjects origin headers from `PUBLIC_ORIGIN`, the browser-facing HTTPS origin. It accepts a 302 only when the redirect resolves to a single full mailbox under `/SOGo/so/` on that public origin. The bridge never follows that redirect. The anonymous sign-in page does not authorize the API.
 
 The packaged SOGo 5.12.4-1.2 fixture reproduced the mailbox redirect for two native SQL logins with the same local part and different domains. A signed-out request returned the login page, and the exact pre-logout cookie stopped authorizing requests after native logout. Separate sessions for the same mailbox received distinct cookies. The adapter depends on these web UI semantics. Re-run the packaged probe when upgrading SOGo. SOGo remains responsible for session expiry and invalidation. The fixture invalidated cookies with the packaged `sogo-tool expire-sessions` action. A one-minute `SOGoSessionTimeout` setting by itself still accepted the idle cookie after 70 seconds, and the packaged cleanup cron entry ships commented. Verify that native SOGo session cleanup is scheduled before enabling the bridge.
@@ -176,10 +183,11 @@ limits concurrent attachment buffers based on this setting and returns HTTP
 503 when capacity is busy. Ordinary downloads stream separately.
 
 Set `ATTACHMENT_DEBUG_NOTICE=1` in the bridge's service environment and
-restart the bridge to show a temporary notice after Files hands an attachment
-to SOGo. The notice defaults to off.
+restart the bridge to display the per-file limit in the attachment picker
+and a temporary notice after Files hands an attachment to SOGo. Both are
+hidden by default. The attachment limit is always enforced.
 
-On disconnect, the bridge clears the local binding and attempts to revoke the Nextcloud app password. If Nextcloud cannot confirm revocation, the Files tab points the user to Nextcloud security settings. Public shares have their own lifecycle and can be managed in Nextcloud.
+On disconnect, the bridge clears the local binding and attempts to revoke the Nextcloud app password. If Nextcloud cannot confirm revocation, the Nextcloud Preferences section points the user to Nextcloud security settings. Public shares have their own lifecycle and can be managed in Nextcloud.
 
 ## Backup and recovery
 
