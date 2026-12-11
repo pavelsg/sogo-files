@@ -4,14 +4,18 @@ import os
 import re
 import threading
 import time
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Iterator
 from contextlib import asynccontextmanager
-from datetime import date, timedelta
-from urllib.parse import quote, unquote, urlsplit
+from datetime import UTC, date, datetime, timedelta
+from enum import StrEnum
+from typing import Annotated, Literal, NotRequired, TypedDict
+from urllib.parse import SplitResult, quote, unquote, urlsplit
+from xml.etree.ElementTree import Element, ParseError
 
 import httpx
 from defusedxml import ElementTree as ET
-from fastapi import Depends, FastAPI, HTTPException, Request
+from defusedxml.common import DefusedXmlException
+from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel, Field, SecretStr
 from starlette.concurrency import run_in_threadpool
@@ -21,14 +25,34 @@ from backend.sogo_session import DEFAULT_INTERNAL_ORIGIN, active_mailbox, valida
 from backend.store import AccountStore, Credential, StoreError
 
 DAV = '{DAV:}'
-PROPS = b'''<d:propfind xmlns:d="DAV:" xmlns:oc="http://owncloud.org/ns"><d:prop>
-<d:resourcetype/><d:getcontentlength/><d:getlastmodified/><d:getcontenttype/>
-<oc:permissions/></d:prop></d:propfind>'''
+OC = '{http://owncloud.org/ns}'
+NC = '{http://nextcloud.org/ns}'
+NAMESPACES = 'xmlns:d="DAV:" xmlns:oc="http://owncloud.org/ns" xmlns:nc="http://nextcloud.org/ns"'
+FILE_PROPERTIES = ('<d:resourcetype/><d:getcontentlength/><d:getlastmodified/>'
+                   '<d:getcontenttype/><oc:permissions/>')
+FILE_PROPFIND = f'<d:propfind {NAMESPACES}><d:prop>{FILE_PROPERTIES}</d:prop></d:propfind>'.encode()
+MOUNT_PROPFIND = (
+    f'<d:propfind {NAMESPACES}><d:prop>{FILE_PROPERTIES}'
+    '<oc:owner-id/><nc:mount-type/></d:prop></d:propfind>'
+).encode()
+TAG_PROPFIND = (
+    f'<d:propfind {NAMESPACES}><d:prop><oc:display-name/><oc:user-visible/></d:prop></d:propfind>'
+).encode()
+TEAM_PROPFIND = (
+    f'<d:propfind {NAMESPACES}><d:prop>{FILE_PROPERTIES}'
+    '<d:displayname/><nc:mount-point/></d:prop></d:propfind>'
+).encode()
+XML_HEADERS = {'Content-Type': 'application/xml; charset=utf-8'}
+RECENT_LIMIT = 100
+TAG_ID_PATTERN = r'[1-9][0-9]{0,18}'
+SHARED_MOUNTS = {'group', 'shared'}
 MAX_METADATA = 8 * 1024 * 1024
 FILE_CHUNK_BYTES = 64 * 1024
 ATTACHMENT_BUFFER_BUDGET = 320 * 1024 * 1024
 ATTACHMENT_MAX_CONCURRENT = 8
 SHARES_ENDPOINT = '/ocs/v2.php/apps/files_sharing/api/v1/shares'
+REMOTE_SHARES_ENDPOINT = '/ocs/v2.php/apps/files_sharing/api/v1/remote_shares'
+DAV_ENDPOINT = '/remote.php/dav/'
 SHARE_OUTCOME_UNKNOWN = 'Nextcloud may have created the link. Check sharing settings in Nextcloud before retrying.'
 API_HEADERS = {
     'Cache-Control': 'no-store',
@@ -42,23 +66,252 @@ def fail(code, message):
     raise HTTPException(code, message)
 
 
-def parts(path):
+class FileView(StrEnum):
+    """Select the listing behind a sidebar entry."""
+
+    ALL = 'all'
+    PERSONAL = 'personal'
+    RECENT = 'recent'
+    FAVORITES = 'favorites'
+    SHARED_WITH_YOU = 'shared-with-you'
+    SHARED_BY_YOU = 'shared-by-you'
+    SHARED_BY_LINK = 'shared-by-link'
+    TEAM_FOLDERS = 'team-folders'
+    TAGS = 'tags'
+
+
+SHARE_VIEWS = {FileView.SHARED_WITH_YOU, FileView.SHARED_BY_YOU, FileView.SHARED_BY_LINK}
+
+
+class FileItem(TypedDict):
+    """A file or directory reachable through the linked account's file root."""
+
+    name: str
+    path: str
+    type: Literal['directory', 'file']
+    size: int | None
+    modified: str | None
+    permissions: str | None
+
+
+class TagItem(TypedDict):
+    """A visible Nextcloud system tag."""
+
+    id: str
+    name: str
+
+
+def parts(path: str) -> list[str]:
+    """Split a decoded logical path into safe Nextcloud file names."""
     # Input is already decoded once by HTTP framework. Encode each component once.
     if not isinstance(path, str) or not path.startswith('/') or path.startswith('//') or len(path) > 4096:
-        fail(400, 'Invalid absolute file path')
+        raise HTTPException(400, 'Invalid absolute file path')
     p = path[1:].removesuffix('/')
     names = p.split('/') if p else []
     if any(not n or n in ('.', '..') or '\\' in n or any(ord(c) < 32 or ord(c) == 127 for c in n) for n in names):
-        fail(400, 'Invalid file path component')
+        raise HTTPException(400, 'Invalid file path component')
     return names
 
 
-def encoded(names):
+def encoded(names: list[str]) -> str:
+    """Encode each name without encoding the separating slashes."""
     return '/'.join(quote(n, safe='') for n in names)
 
 
-def canonical(path):
+def canonical(path: str) -> str:
+    """Return a validated absolute logical path without trailing slashes."""
     return '/' + '/'.join(parts(path))
+
+
+def filter_report(tag_id: int | None = None) -> bytes:
+    """Build the report for favorites or files bearing a system tag ID."""
+    if tag_id is None:
+        rule = '<oc:favorite>1</oc:favorite>'
+    else:
+        if type(tag_id) is not int or not re.fullmatch(TAG_ID_PATTERN, str(tag_id)):
+            raise HTTPException(400, 'Invalid system tag ID')
+        rule = f'<oc:systemtag>{tag_id}</oc:systemtag>'
+    return (
+        f'<oc:filter-files {NAMESPACES}><d:prop>{FILE_PROPERTIES}</d:prop>'
+        f'<oc:filter-rules>{rule}</oc:filter-rules></oc:filter-files>'
+    ).encode()
+
+
+def recent_search(uid: str, since: int, *, use_upload_time: bool) -> bytes:
+    """Query the linked file root for recent uploads and modifications."""
+    if parts('/' + uid) != [uid] or type(since) is not int:
+        raise HTTPException(400, 'Invalid recent file search')
+    modified = f'<d:gt><d:prop><d:getlastmodified/></d:prop><d:literal>{since}</d:literal></d:gt>'
+    date_filter = modified
+    order_property = '<d:getlastmodified/>'
+    if use_upload_time:
+        uploaded = f'<d:gt><d:prop><nc:upload_time/></d:prop><d:literal>{since}</d:literal></d:gt>'
+        date_filter = f'<d:or>{modified}{uploaded}</d:or>'
+        order_property = '<nc:last_activity/>'
+    # Match the Files app by including files and empty folders, avoiding
+    # populated folders that only changed as a side effect of a child update.
+    return f'''<d:searchrequest {NAMESPACES}>
+      <d:basicsearch>
+        <d:select><d:prop>{FILE_PROPERTIES}</d:prop></d:select>
+        <d:from><d:scope><d:href>/files/{encoded([uid])}/</d:href><d:depth>infinity</d:depth></d:scope></d:from>
+        <d:where><d:and>
+          <d:or>
+            <d:not><d:eq><d:prop><d:getcontenttype/></d:prop><d:literal>httpd/unix-directory</d:literal></d:eq></d:not>
+            <d:eq><d:prop><oc:size/></d:prop><d:literal>0</d:literal></d:eq>
+          </d:or>
+          {date_filter}
+        </d:and></d:where>
+        <d:orderby><d:order><d:prop>{order_property}</d:prop><d:descending/></d:order></d:orderby>
+        <d:limit><d:nresults>{RECENT_LIMIT}</d:nresults></d:limit>
+      </d:basicsearch>
+    </d:searchrequest>'''.encode()
+
+
+def relative_names(href: str, base: SplitResult, prefix: str) -> list[str] | None:
+    """Accept only paths within the requested same-origin DAV collection."""
+    if '?' in href or '#' in href or any(ord(char) < 32 or ord(char) == 127 for char in href):
+        return None
+    try:
+        target = urlsplit(href)
+    except ValueError:
+        return None
+    if ((target.scheme or target.netloc)
+            and (target.scheme, target.netloc) != (base.scheme, base.netloc)):
+        return None
+    if target.path == prefix.removesuffix('/'):
+        return []
+    if not target.path.startswith(prefix):
+        return None
+    remainder = target.path[len(prefix):]
+    segments = remainder.removesuffix('/').split('/') if remainder else []
+    try:
+        names = [unquote(segment, errors='strict') for segment in segments]
+        if any('/' in name for name in names) or parts('/' + '/'.join(names)) != names:
+            return None
+    except (HTTPException, UnicodeDecodeError):
+        return None
+    return names
+
+
+def read_properties(xml: bytes, dav_root: str) -> Iterator[tuple[list[str], dict[str, Element]]]:
+    """Yield only successful property sets for validated DAV resources."""
+    try:
+        root = ET.fromstring(xml, forbid_dtd=True)
+    except (ParseError, DefusedXmlException, LookupError, ValueError):
+        raise HTTPException(502, 'Invalid WebDAV XML response') from None
+    if root.tag != DAV + 'multistatus':
+        raise HTTPException(502, 'Unexpected WebDAV response')
+    base = urlsplit(dav_root)
+    prefix = base.path.removesuffix('/') + '/'
+    for entry in root.findall(DAV + 'response'):
+        names = relative_names(entry.findtext(DAV + 'href', ''), base, prefix)
+        if names is None:
+            continue
+        props = {}
+        for propstat in entry.findall(DAV + 'propstat'):
+            if re.search(r'\s200(?:\s|$)', propstat.findtext(DAV + 'status', '')):
+                prop = propstat.find(DAV + 'prop')
+                if prop is not None:
+                    props.update({child.tag: child for child in prop})
+        yield names, props
+
+
+def property_text(props: dict[str, Element], key: str) -> str | None:
+    """Return a property value, allowing unreported or empty properties."""
+    element = props.get(key)
+    return element.text if element is not None else None
+
+
+def file_item(names: list[str], props: dict[str, Element], *, folder: bool) -> FileItem:
+    """Normalize DAV file metadata for the sidebar and file actions."""
+    size = property_text(props, DAV + 'getcontentlength')
+    return {
+        'name': names[-1],
+        'path': '/' + '/'.join(names),
+        'type': 'directory' if folder else 'file',
+        'size': int(size) if not folder and size and size.isdecimal() and len(size) <= 19 else None,
+        'modified': property_text(props, DAV + 'getlastmodified'),
+        'permissions': property_text(props, OC + 'permissions'),
+    }
+
+
+def sorted_items(items: list[FileItem]) -> list[FileItem]:
+    """Order folders first and names case-insensitively within each kind."""
+    return sorted(items, key=lambda item: (item['type'] != 'directory', item['name'].casefold()))
+
+
+def parse_listing(
+    xml: bytes, requested: str, dav_root: str, *,
+    personal_owner: str | None = None, team_folders: bool = False,
+) -> list[FileItem]:
+    """Read direct children and optionally filter by ownership or team mount."""
+    parent = parts(requested)
+    found_folder = False
+    items = []
+    for names, props in read_properties(xml, dav_root):
+        resource_type = props.get(DAV + 'resourcetype')
+        if resource_type is None:
+            continue
+        folder = resource_type.find(DAV + 'collection') is not None
+        if names == parent:
+            found_folder = folder
+            continue
+        if not names or names[:-1] != parent:
+            continue
+        mount = property_text(props, NC + 'mount-type')
+        if personal_owner is not None:
+            if property_text(props, OC + 'owner-id') != personal_owner or mount in SHARED_MOUNTS:
+                continue
+        if team_folders and (not folder or mount != 'group'):
+            continue
+        items.append(file_item(names, props, folder=folder))
+    if not found_folder:
+        raise HTTPException(404, 'Directory not found or inaccessible')
+    return sorted_items(items)
+
+
+def parse_search_results(xml: bytes, dav_root: str) -> list[FileItem]:
+    """Read files at any depth in the linked root, preserving search order."""
+    items: dict[str, FileItem] = {}
+    for names, props in read_properties(xml, dav_root):
+        resource_type = props.get(DAV + 'resourcetype')
+        if names and resource_type is not None:
+            item = file_item(names, props, folder=resource_type.find(DAV + 'collection') is not None)
+            items.setdefault(item['path'], item)
+    return list(items.values())
+
+
+def parse_tags(xml: bytes, dav_root: str) -> list[TagItem]:
+    """Read visible system tags and ignore unrelated DAV resources."""
+    tags: dict[int, TagItem] = {}
+    for names, props in read_properties(xml, dav_root):
+        if len(names) != 1 or not re.fullmatch(TAG_ID_PATTERN, names[0]):
+            continue
+        name = property_text(props, OC + 'display-name')
+        if name and property_text(props, OC + 'user-visible') in ('true', '1'):
+            tag_id = int(names[0])
+            # Keep large IDs lossless when the browser reads the JSON.
+            tags[tag_id] = {'id': names[0], 'name': name}
+    return sorted(tags.values(), key=lambda tag: (tag['name'].casefold(), int(tag['id'])))
+
+
+def parse_team_folders(xml: bytes, dav_root: str) -> list[FileItem]:
+    """Translate Team folder resources into mount paths under All files."""
+    items: dict[str, FileItem] = {}
+    for names, props in read_properties(xml, dav_root):
+        resource_type = props.get(DAV + 'resourcetype')
+        mount_point = property_text(props, NC + 'mount-point')
+        if len(names) != 1 or resource_type is None or resource_type.find(DAV + 'collection') is None or not mount_point:
+            continue
+        try:
+            mount = parts(mount_point)
+        except HTTPException:
+            continue
+        item = file_item(mount or names, props, folder=True)
+        item['path'] = '/' + '/'.join(mount)
+        item['name'] = property_text(props, DAV + 'displayname') or item['name']
+        items.setdefault(item['path'], item)
+    return sorted_items(list(items.values()))
 
 
 def check_segment(uid):
@@ -92,71 +345,67 @@ def safe_url(url, base, allowed):
     return url
 
 
-def parse_listing(xml, requested, dav_root):
-    """Only direct children of the requested directory, successful propstats only."""
-    try:
-        root = ET.fromstring(xml)
-    except Exception:
-        # Includes defusedxml's prohibited entity/DTD exceptions.
-        fail(502, 'Invalid WebDAV XML response')
-    if root.tag != DAV + 'multistatus':
-        fail(502, 'Unexpected WebDAV response')
-    parent = parts(requested)
-    base = urlsplit(dav_root)
-    prefix = base.path.rstrip('/') + '/'
-    result = []
-    found_folder = False
-    for entry in root.findall(DAV + 'response'):
-        href = entry.findtext(DAV + 'href', '')
-        try:
-            u = urlsplit(href)
-        except ValueError:
+class FileListing(TypedDict):
+    """Return file items and, for the Tags index, selectable tags."""
+
+    path: str
+    items: list[FileItem]
+    tags: NotRequired[list[TagItem]]
+
+
+def share_items(records: object, view: FileView, *, federated: bool = False) -> list[FileItem]:
+    """Map available OCS shares to logical file paths without exposing tokens."""
+    if not isinstance(records, list):
+        fail(502, 'Invalid Nextcloud share list')
+    incoming = view == FileView.SHARED_WITH_YOU
+    items: dict[str, FileItem] = {}
+    for record in records:
+        if not isinstance(record, dict):
             continue
-        if u.netloc and (u.scheme, u.netloc) != (base.scheme, base.netloc):
+        if view == FileView.SHARED_BY_LINK and str(record.get('share_type')) != '3':
             continue
-        if u.query or u.fragment or not u.path.startswith(prefix):
-            # Some servers omit the final slash on the user's root collection.
-            if u.path != prefix.rstrip('/') or u.query or u.fragment:
+        if incoming:
+            state = record.get('state', record.get('accepted', 1))
+            if str(state) != '1' or str(record.get('permissions')) == '0':
                 continue
-        raw = u.path[len(prefix):].rstrip('/')
-        try:
-            names = [unquote(s, errors='strict') for s in raw.split('/')] if raw else []
-        except UnicodeDecodeError:
+        if federated:
+            path_value = record.get('mountpoint')
+            item_type = record.get('type')
+            mime_type = record.get('mimetype')
+            if item_type == 'dir' or mime_type == 'httpd/unix-directory':
+                item_type = 'folder'
+            elif item_type is None and isinstance(mime_type, str) and mime_type:
+                item_type = 'file'
+        else:
+            path_value = record.get('path')
+            if incoming and path_value is None:
+                path_value = record.get('file_target')
+            item_type = record.get('item_type')
+        if item_type not in ('file', 'folder') or not isinstance(path_value, str):
             continue
-        if any('/' in n for n in names):
-            continue
         try:
-            if parts('/' + '/'.join(names)) != names:
-                continue
+            path = canonical(path_value)
         except HTTPException:
             continue
-        prop = {}
-        for ps in entry.findall(DAV + 'propstat'):
-            if re.search(r'\s200(?:\s|$)', ps.findtext(DAV + 'status', '')):
-                p = ps.find(DAV + 'prop')
-                if p is not None:
-                    prop.update({child.tag: child for child in p})
-        typ = prop.get(DAV + 'resourcetype')
-        if typ is None:
+        if path == '/' or path in items:
             continue
-        folder = typ.find(DAV + 'collection') is not None
-        if names == parent:
-            found_folder = folder
-            continue
-        if names[:-1] != parent or len(names) != len(parent) + 1:
-            continue
-        def text(tag):
-            el = prop.get(tag)
-            return el.text if el is not None else None
-        size = text(DAV + 'getcontentlength')
-        result.append(dict(name=names[-1], path='/' + '/'.join(names),
-                           type='directory' if folder else 'file',
-                           size=int(size) if not folder and size and size.isdecimal() and len(size) <= 19 else None,
-                           modified=text(DAV + 'getlastmodified'),
-                           permissions=text('{http://owncloud.org/ns}permissions')))
-    if not found_folder:
-        fail(404, 'Directory not found or inaccessible')
-    return sorted(result, key=lambda x: (x['type'] != 'directory', x['name'].casefold()))
+        size = record.get('item_size')
+        timestamp = record.get('mtime' if federated else 'item_mtime')
+        modified = None
+        if type(timestamp) is int:
+            try:
+                modified = datetime.fromtimestamp(timestamp, UTC).isoformat()
+            except (OverflowError, OSError, ValueError):
+                pass  # The file remains reachable even with an out-of-range timestamp.
+        items[path] = {
+            'name': path.rsplit('/', 1)[-1],
+            'path': path,
+            'type': 'directory' if item_type == 'folder' else 'file',
+            'size': size if item_type == 'file' and type(size) is int and 0 <= size < (1 << 63) else None,
+            'modified': modified,
+            'permissions': None,
+        }
+    return sorted_items(list(items.values()))
 
 
 class Share(BaseModel):
@@ -311,9 +560,11 @@ def create_app(
         except (ValueError, UnicodeDecodeError):
             fail(502, 'Invalid JSON from Nextcloud')
 
-    def ocs(method, endpoint, cred, **kw):
+    def ocs(method, endpoint, cred, *, params: dict[str, str] | None = None, **kw):
         """Return OCS response data and distinguish rejection from upstream failure."""
-        _, raw = request(method, nc + endpoint, cred, headers={'OCS-APIRequest': 'true', 'Accept': 'application/json'}, params={'format': 'json'}, **kw)
+        _, raw = request(method, nc + endpoint, cred,
+                         headers={'OCS-APIRequest': 'true', 'Accept': 'application/json'},
+                         params={**(params or {}), 'format': 'json'}, **kw)
         data = decode_json(raw).get('ocs')
         if not isinstance(data, dict) or not isinstance(data.get('meta'), dict):
             fail(502, 'Invalid Nextcloud OCS response')
@@ -331,7 +582,7 @@ def create_app(
         return cred
 
     def root(cred):
-        return nc + '/remote.php/dav/files/' + quote(cred.uid, safe='') + '/'
+        return nc + DAV_ENDPOINT + 'files/' + quote(cred.uid, safe='') + '/'
 
     def dav_url(cred, path):
         return root(cred) + encoded(parts(path))
@@ -444,13 +695,85 @@ def create_app(
             revoked = revoke(cred) if cred else None
         return {'connected': False, 'revokedInNextcloud': revoked}
 
-    @app.get('/list')
-    def listing(path: str = '/', user: str = Depends(identity)):
-        path = canonical(path)
-        cred = account(user)
+    def list_directory(cred: Credential, path: str, view: FileView) -> list[FileItem]:
+        """List direct file children using the metadata required by the view."""
         url = dav_url(cred, path).rstrip('/') + '/'
-        _, content = request('PROPFIND', url, cred, expected=(207,), headers={'Depth': '1', 'Content-Type': 'application/xml'}, content=PROPS)
-        return {'path': path, 'items': parse_listing(content, path, root(cred))}
+        with_mounts = view in (FileView.PERSONAL, FileView.TEAM_FOLDERS)
+        _, content = request('PROPFIND', url, cred, expected=(207,), headers={**XML_HEADERS, 'Depth': '1'},
+                             content=MOUNT_PROPFIND if with_mounts else FILE_PROPFIND)
+        return parse_listing(content, path, root(cred),
+                             personal_owner=cred.uid if view == FileView.PERSONAL else None,
+                             team_folders=view == FileView.TEAM_FOLDERS)
+
+    def list_recent(cred: Credential) -> list[FileItem]:
+        """Get the most recent files, with a fallback for older DAV search."""
+        since = int(time.time()) - 14 * 24 * 60 * 60
+        url = nc + DAV_ENDPOINT
+        status, content = request('SEARCH', url, cred, expected=(207, 400, 422, 501), headers=XML_HEADERS,
+                                  content=recent_search(cred.uid, since, use_upload_time=True))
+        if status != 207:
+            _, content = request('SEARCH', url, cred, expected=(207,), headers=XML_HEADERS,
+                                 content=recent_search(cred.uid, since, use_upload_time=False))
+        return parse_search_results(content, root(cred))[:RECENT_LIMIT]
+
+    def list_shares(cred: Credential, view: FileView) -> list[FileItem]:
+        """List local shares and add accepted federation mounts for received shares."""
+        incoming = view == FileView.SHARED_WITH_YOU
+        params = {'shared_with_me': 'true'} if incoming else None
+        items = share_items(ocs('GET', SHARES_ENDPOINT, cred, params=params), view)
+        if not incoming:
+            return items
+        try:
+            remote = ocs('GET', REMOTE_SHARES_ENDPOINT, cred)
+        except HTTPException as error:
+            if error.status_code != 404:
+                raise
+            return items
+        by_path = {item['path']: item for item in share_items(remote, view, federated=True)}
+        by_path.update({item['path']: item for item in items})
+        return sorted_items(list(by_path.values()))
+
+    def list_team_folders(cred: Credential) -> list[FileItem]:
+        """List team mounts, including mounts below the user's file root."""
+        url = nc + DAV_ENDPOINT + 'groupfolders/' + quote(cred.uid, safe='') + '/'
+        status, content = request('PROPFIND', url, cred, expected=(207, 404),
+                                  headers={**XML_HEADERS, 'Depth': '1'}, content=TEAM_PROPFIND)
+        if status == 404:
+            # Older versions of the optional app expose mounts through Files alone.
+            return list_directory(cred, '/', FileView.TEAM_FOLDERS)
+        return parse_team_folders(content, url)
+
+    @app.get('/list')
+    def listing(
+        path: str = '/',
+        view: FileView = FileView.ALL,
+        tag: Annotated[str | None, Query(pattern=f'^{TAG_ID_PATTERN}$')] = None,
+        user: str = Depends(identity),
+    ) -> FileListing:
+        """List the linked account's files for the requested sidebar view."""
+        path = canonical(path)
+        navigable = view in (FileView.ALL, FileView.PERSONAL)
+        if not navigable and path != '/':
+            fail(400, 'This view uses the file root')
+        if tag is not None and view != FileView.TAGS:
+            fail(400, 'Select Tags to use a tag filter')
+        cred = account(user)
+        if navigable:
+            return {'path': path, 'items': list_directory(cred, path, view)}
+        if view == FileView.TEAM_FOLDERS:
+            return {'path': path, 'items': list_team_folders(cred)}
+        if view == FileView.RECENT:
+            return {'path': path, 'items': list_recent(cred)}
+        if view in SHARE_VIEWS:
+            return {'path': path, 'items': list_shares(cred, view)}
+        if view == FileView.TAGS and tag is None:
+            url = nc + DAV_ENDPOINT + 'systemtags/'
+            _, content = request('PROPFIND', url, cred, expected=(207,),
+                                 headers={**XML_HEADERS, 'Depth': '1'}, content=TAG_PROPFIND)
+            return {'path': path, 'items': [], 'tags': parse_tags(content, url)}
+        _, content = request('REPORT', root(cred), cred, expected=(207,), headers=XML_HEADERS,
+                             content=filter_report(int(tag) if tag is not None else None))
+        return {'path': path, 'items': sorted_items(parse_search_results(content, root(cred)))}
 
     def open_file(path, user):
         names = parts(path)

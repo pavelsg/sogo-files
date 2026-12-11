@@ -3,11 +3,16 @@ import os
 from collections.abc import Iterator
 from urllib.parse import parse_qs
 from uuid import uuid4
+from xml.etree import ElementTree
+from xml.sax.saxutils import escape
+
 import httpx
 import pytest
-from fastapi.testclient import TestClient
 from cryptography.fernet import Fernet
-from backend.app import create_app, parse_listing
+from fastapi import HTTPException
+from fastapi.testclient import TestClient
+
+from backend.app import create_app, filter_report, parse_listing, parse_search_results
 from backend.sogo_session import validate_internal_origin
 from backend.store import AccountStore
 
@@ -21,18 +26,22 @@ ORIGIN_HEADERS = {'Origin': 'https://mail.example.test', 'X-Sogo-Files': '1'}
 NC = 'https://cloud.example.test/nextcloud'
 ORIGIN = 'https://mail.example.test'
 ROOT = '/nextcloud/remote.php/dav/files/alice/'
+TEAM_ROOT = '/nextcloud/remote.php/dav/groupfolders/alice/'
+DAV_NS = {'d': 'DAV:', 'oc': 'http://owncloud.org/ns', 'nc': 'http://nextcloud.org/ns'}
 
 
-def xml_entry(path, directory=False, size='7', status='200 OK'):
-    from xml.sax.saxutils import escape
+def xml_entry(path, directory=False, size='7', status='200 OK', *, properties=''):
+    """Build a DAV response with optional feature-specific properties."""
     return f'''<d:response><d:href>{escape(path)}</d:href><d:propstat><d:prop>
     <d:resourcetype>{'<d:collection/>' if directory else ''}</d:resourcetype>
     <d:getcontentlength>{size}</d:getcontentlength><d:getlastmodified>Thu, 10 Dec 2026 10:00:00 GMT</d:getlastmodified>
-    </d:prop><d:status>HTTP/1.1 {status}</d:status></d:propstat></d:response>'''
+    {properties}</d:prop><d:status>HTTP/1.1 {status}</d:status></d:propstat></d:response>'''
 
 
 def listing(*entries):
-    return ('<d:multistatus xmlns:d="DAV:">' + ''.join(entries) + '</d:multistatus>').encode()
+    """Wrap valid DAV responses in a multi-status document."""
+    namespaces = ' '.join(f'xmlns:{prefix}="{uri}"' for prefix, uri in DAV_NS.items())
+    return (f'<d:multistatus {namespaces}>' + ''.join(entries) + '</d:multistatus>').encode()
 
 
 def ocs(data, code=200):
@@ -86,6 +95,8 @@ def setup(monkeypatch, request):
             assert req.method == 'DELETE'
             assert req.headers['ocs-apirequest'] == 'true'
             return ocs([], state['revoke_code'])
+        if 'browse_upstream' in state:
+            return state['browse_upstream'](req)
         if req.method == 'PROPFIND':
             assert req.headers['depth'] == '1'
             return httpx.Response(207, content=listing(xml_entry(ROOT, True), xml_entry(ROOT + 'Docs/', True), xml_entry(ROOT + 'file%20%26%20%252e%25.txt'), xml_entry(ROOT+'Docs/nested.txt'), xml_entry(ROOT+'denied.txt', status='403 Forbidden'), xml_entry(ROOT+'bad%2Fname.txt')))
@@ -184,6 +195,322 @@ def test_paths(setup):
     for path in ['/../secret','/a/./b','/a//b','/a\\b','/a\x00b','relative']:
         assert client.get('/list', params={'path':path}).status_code == 400
     assert client.get('/download', params={'path':'/'}).status_code == 400
+
+
+@pytest.mark.parametrize(('view', 'path', 'results'), [
+    ('personal', '/', ['/Personal', '/mine.txt']),
+    ('personal', '/Personal', ['/Personal/child.txt']),
+    ('team-folders', '/', ['/Team']),
+])
+def test_listing_filters_personal_files_and_team_folders(setup, view, path, results):
+    """Filter personal DAV listings and fall back when team-folder DAV is absent."""
+    client, state, _ = setup
+    connect(client)
+    owner = '<oc:owner-id>alice</oc:owner-id>'
+    group = '<nc:mount-type>group</nc:mount-type>'
+    shared = '<nc:mount-type>shared</nc:mount-type>'
+    content = listing(
+        xml_entry(ROOT, True),
+        xml_entry(ROOT + 'Personal/', True, properties=owner),
+        xml_entry(ROOT + 'Personal/child.txt', properties=owner),
+        xml_entry(ROOT + 'mine.txt', properties=owner),
+        xml_entry(ROOT + 'Team/', True, properties=owner + group),
+        xml_entry(ROOT + 'Team/inside.txt', properties=owner + group),
+        xml_entry(ROOT + 'Incoming/', True, properties=owner + shared),
+        xml_entry(ROOT + 'local-but-foreign.txt', properties='<oc:owner-id>bob</oc:owner-id>'),
+    )
+
+    def upstream(req: httpx.Request) -> httpx.Response:
+        """Simulate an older server without the separate team-folder collection."""
+        if req.url.path.rstrip('/') == TEAM_ROOT.rstrip('/'):
+            assert view == 'team-folders'
+            return httpx.Response(404)
+        return httpx.Response(207, content=content)
+
+    state['browse_upstream'] = upstream
+    before = len(state['requests'])
+
+    response = client.get('/list', params={'view': view, 'path': path})
+
+    assert response.status_code == 200, response.text
+    assert response.json()['path'] == path
+    assert [item['path'] for item in response.json()['items']] == results
+    request = state['requests'][-1]
+    assert request.method == 'PROPFIND'
+    assert request.url.path == ROOT + (path.strip('/') + '/' if path != '/' else '')
+    assert request.headers['depth'] == '1'
+    properties = ElementTree.fromstring(request.content).find('d:prop', DAV_NS)
+    assert properties.find('nc:mount-type', DAV_NS) is not None
+    if view == 'personal':
+        assert properties.find('oc:owner-id', DAV_NS) is not None
+    else:
+        fallback_requests = state['requests'][before:]
+        assert [req.url.path.rstrip('/') for req in fallback_requests] == [
+            TEAM_ROOT.rstrip('/'), ROOT.rstrip('/'),
+        ]
+
+
+def test_team_folder_collection_maps_visible_mount_points(setup):
+    """Use actual mount paths from the collection, including nested mounts."""
+    client, state, _ = setup
+    connect(client)
+    state['browse_upstream'] = lambda req: httpx.Response(207, content=listing(
+        xml_entry(TEAM_ROOT, True),
+        xml_entry(TEAM_ROOT + 'Design/', True, properties=(
+            '<nc:mount-point>/Teams/Design/</nc:mount-point><d:displayname>Design &amp; UX</d:displayname>'
+        )),
+        xml_entry(TEAM_ROOT + 'Ops/', True, properties='<nc:mount-point>/Ops/</nc:mount-point>'),
+        xml_entry(TEAM_ROOT + 'Missing/', True),
+        xml_entry(TEAM_ROOT + 'Traversal/', True, properties='<nc:mount-point>/Ops/../Data</nc:mount-point>'),
+        xml_entry(TEAM_ROOT + 'Remote/', True, properties='<nc:mount-point>https://evil.example/Outside</nc:mount-point>'),
+        xml_entry(TEAM_ROOT + 'Design/Nested/', True, properties='<nc:mount-point>/Unrelated</nc:mount-point>'),
+        xml_entry('https://elsewhere.test' + TEAM_ROOT + 'Remote/', True, properties=(
+            '<nc:mount-point>/Foreign</nc:mount-point>'
+        )),
+        xml_entry(TEAM_ROOT + 'file.txt', properties='<nc:mount-point>/File</nc:mount-point>'),
+    ))
+    before = len(state['requests'])
+
+    response = client.get('/list', params={'view': 'team-folders'})
+
+    assert response.status_code == 200, response.text
+    items = response.json()['items']
+    assert {(item['path'], item['name'], item['type']) for item in items} == {
+        ('/Teams/Design', 'Design & UX', 'directory'), ('/Ops', 'Ops', 'directory')
+    }
+    request, = state['requests'][before:]
+    assert request.method == 'PROPFIND' and request.url.path.rstrip('/') == TEAM_ROOT.rstrip('/')
+    assert request.headers['depth'] == '1'
+    assert ElementTree.fromstring(request.content).find('d:prop/nc:mount-point', DAV_NS) is not None
+
+
+@pytest.mark.parametrize(('params', 'filter_name', 'filter_value'), [
+    ({'view': 'favorites'}, 'oc:favorite', '1'),
+    ({'view': 'tags', 'tag': '104'}, 'oc:systemtag', '104'),
+])
+def test_report_lists_nested_files_and_preserves_safe_paths(setup, params, filter_name, filter_value):
+    """A virtual listing returns descendants without requiring a root response."""
+    client, state, _ = setup
+    connect(client)
+    state['browse_upstream'] = lambda req: httpx.Response(207, content=listing(
+        xml_entry(ROOT + 'Docs/Nested/', True),
+        xml_entry(ROOT + 'Docs/name%20%26%20%252e.txt'),
+        xml_entry(ROOT + 'Docs/denied.txt', status='403 Forbidden'),
+        xml_entry(ROOT + 'Docs/%2e%2e/inaccessible.txt'),
+        xml_entry(ROOT + 'Docs/unsafe%2Fname.txt'),
+        xml_entry(ROOT + 'Docs/private.txt?name=other'),
+        xml_entry('https://elsewhere.test' + ROOT + 'Docs/foreign.txt'),
+        xml_entry('/nextcloud/remote.php/dav/files/bob/foreign.txt'),
+    ))
+
+    response = client.get('/list', params=params)
+
+    assert response.status_code == 200, response.text
+    assert response.json()['path'] == '/'
+    assert {(item['path'], item['type']) for item in response.json()['items']} == {
+        ('/Docs/Nested', 'directory'), ('/Docs/name & %2e.txt', 'file'),
+    }
+    request = state['requests'][-1]
+    assert request.method == 'REPORT'
+    assert request.url.path.rstrip('/') == ROOT.rstrip('/')
+    report = ElementTree.fromstring(request.content)
+    assert report.tag == '{http://owncloud.org/ns}filter-files'
+    assert report.findtext(f'oc:filter-rules/{filter_name}', namespaces=DAV_NS) == filter_value
+
+
+def test_tags_index_includes_only_visible_tags_with_numeric_ids(setup):
+    """List visible tags using DAV metadata instead of trusting arbitrary paths."""
+    client, state, _ = setup
+    connect(client)
+    tag_root = '/nextcloud/remote.php/dav/systemtags/'
+
+    def tag_properties(name: str, *, visible: bool = True) -> str:
+        """Represent one user-facing system tag."""
+        return (
+            f'<oc:display-name>{escape(name)}</oc:display-name>'
+            f'<oc:user-visible>{str(visible).lower()}</oc:user-visible>'
+        )
+
+    state['browse_upstream'] = lambda req: httpx.Response(207, content=listing(
+        xml_entry(tag_root, True),
+        xml_entry(tag_root + '42', properties=tag_properties('Planning & ops')),
+        xml_entry(tag_root + '43', properties=tag_properties('Hidden', visible=False)),
+        xml_entry(tag_root + '44', properties=tag_properties('Denied'), status='403 Forbidden'),
+        xml_entry(tag_root + '4/private', properties=tag_properties('Nested')),
+        xml_entry(tag_root + 'invalid', properties=tag_properties('Invalid')),
+        xml_entry('https://elsewhere.test' + tag_root + '46', properties=tag_properties('Wrong origin')),
+    ))
+
+    response = client.get('/list', params={'view': 'tags'})
+
+    assert response.status_code == 200, response.text
+    payload = response.json()
+    assert payload['path'] == '/' and payload['items'] == []
+    assert [(str(tag['id']), tag['name']) for tag in payload['tags']] == [('42', 'Planning & ops')]
+    request = state['requests'][-1]
+    assert request.method == 'PROPFIND' and request.url.path.rstrip('/') == tag_root.rstrip('/')
+    assert request.headers['depth'] == '1'
+
+
+def test_recent_uses_account_scope_and_keeps_result_order(setup):
+    """Recent is a bounded DAV search and keeps the server's activity order."""
+    client, state, _ = setup
+    connect(client)
+    state['browse_upstream'] = lambda req: httpx.Response(207, content=listing(
+        xml_entry(ROOT + 'Documents/Z.txt'),
+        xml_entry(ROOT + 'Documents/A.txt'),
+        xml_entry('/nextcloud/remote.php/dav/files/bob/secret.txt'),
+    ))
+
+    response = client.get('/list', params={'view': 'recent'})
+
+    assert response.status_code == 200, response.text
+    assert [item['path'] for item in response.json()['items']] == ['/Documents/Z.txt', '/Documents/A.txt']
+    request = state['requests'][-1]
+    assert request.method == 'SEARCH' and request.url.path.rstrip('/') == '/nextcloud/remote.php/dav'
+    search = ElementTree.fromstring(request.content)
+    assert search.findtext('.//d:scope/d:href', namespaces=DAV_NS).rstrip('/') == '/files/alice'
+    assert search.findtext('.//d:scope/d:depth', namespaces=DAV_NS) == 'infinity'
+    assert search.findtext('.//d:limit/d:nresults', namespaces=DAV_NS) == '100'
+    assert search.find('.//d:orderby/d:order/d:descending', DAV_NS) is not None
+
+
+def test_recent_retries_when_server_rejects_activity_properties(setup):
+    """Keep Recent usable with older DAV search implementations."""
+    client, state, _ = setup
+    connect(client)
+
+    def upstream(req: httpx.Request) -> httpx.Response:
+        """Reject newer filter properties and allow a modified-date query."""
+        if b'last_activity' in req.content or b'upload_time' in req.content:
+            return httpx.Response(400)
+        return httpx.Response(207, content=listing(xml_entry(ROOT + 'Current.txt')))
+
+    state['browse_upstream'] = upstream
+    before = len(state['requests'])
+
+    response = client.get('/list', params={'view': 'recent'})
+
+    assert response.status_code == 200, response.text
+    assert [item['path'] for item in response.json()['items']] == ['/Current.txt']
+    first, fallback = state['requests'][before:]
+    first_xml = ElementTree.fromstring(first.content)
+    fallback_xml = ElementTree.fromstring(fallback.content)
+    assert first_xml.find('.//d:orderby//nc:last_activity', DAV_NS) is not None
+    assert fallback_xml.find('.//d:orderby//d:getlastmodified', DAV_NS) is not None
+    assert b'upload_time' not in fallback.content and b'last_activity' not in fallback.content
+
+
+def test_recent_preserves_auth_error_without_retry(setup):
+    """Retry only search compatibility errors, preserving revocation feedback."""
+    client, state, _ = setup
+    connect(client)
+    state['browse_upstream'] = lambda req: httpx.Response(401)
+    before = len(state['requests'])
+
+    response = client.get('/list', params={'view': 'recent'})
+
+    assert response.status_code == 401
+    assert 'expired or was revoked' in response.json()['detail']
+    assert [req.method for req in state['requests'][before:]] == ['SEARCH']
+
+
+@pytest.mark.parametrize(('view', 'remote_available', 'expected'), [
+    ('shared-with-you', False, {'/Incoming/Renamed': 'directory', '/Old target': 'file'}),
+    ('shared-with-you', True, {
+        '/Incoming/Renamed': 'directory', '/Old target': 'file',
+        '/Cloud/Remote folder': 'directory', '/Cloud/report.txt': 'file',
+    }),
+    ('shared-by-you', False, {'/Docs/link.txt': 'file', '/Docs/group.txt': 'file'}),
+    ('shared-by-link', False, {'/Docs/link.txt': 'file'}),
+])
+def test_shares_choose_accessible_paths_and_list_only_matching_types(setup, view, remote_available, expected):
+    """Normalize share records into usable DAV paths without leaking share tokens."""
+    client, state, _ = setup
+    connect(client)
+    incoming = view == 'shared-with-you'
+    local_shares = [
+        {'path': '/Docs/link.txt', 'item_type': 'file', 'share_type': 3, 'permissions': 1, 'token': 'private-token'},
+        {'path': '/Docs/link.txt', 'item_type': 'file', 'share_type': '3', 'permissions': 1},
+        {'path': '/Docs/group.txt', 'item_type': 'file', 'share_type': 1, 'permissions': 1},
+        {'path': '/Docs/../outside.txt', 'item_type': 'file', 'share_type': 3, 'permissions': 1},
+        {'path': 'https://other.example.test/side.txt', 'item_type': 'file', 'share_type': 3, 'permissions': 1},
+        {'path': '/unknown', 'item_type': 'unknown', 'share_type': 3, 'permissions': 1},
+    ]
+    incoming_shares = [
+        {'item_type': 'folder', 'share_type': 0, 'file_target': '/Stale target',
+         'path': '/Incoming/Renamed', 'permissions': 1},
+        {'item_type': 'folder', 'share_type': 0, 'path': '/Incoming/Denied', 'permissions': 0},
+        {'item_type': 'file', 'share_type': 0, 'file_target': '/Old target', 'permissions': 1},
+        {'item_type': 'file', 'share_type': 0, 'path': '/Incoming/Pending', 'permissions': 1, 'accepted': 0},
+    ]
+    remote_shares = [
+        {'mountpoint': '/Cloud/Remote folder', 'name': '/Remote name', 'accepted': 1, 'remote_id': '52',
+         'type': 'dir', 'mimetype': 'httpd/unix-directory', 'permissions': 1, 'refresh_token': 'private-remote-token'},
+        {'mountpoint': '/Cloud/report.txt', 'accepted': 1, 'remote_id': '53', 'type': 'file',
+         'mimetype': 'text/plain', 'permissions': 1, 'item_size': 72, 'mtime': 1765456800},
+        {'mountpoint': '/Cloud/Pending', 'accepted': 0, 'remote_id': '54', 'type': 'dir', 'permissions': 1},
+        {'mountpoint': '/Cloud/../Other', 'accepted': 1, 'remote_id': '55', 'type': 'dir', 'permissions': 1},
+        {'mountpoint': '/Incoming/Renamed', 'accepted': 1, 'remote_id': '56', 'type': 'dir', 'permissions': 1},
+    ]
+
+    def upstream(req: httpx.Request) -> httpx.Response:
+        """Deliver the OCS record set requested by the current view."""
+        assert req.method == 'GET'
+        assert req.headers['ocs-apirequest'] == 'true'
+        assert req.url.params.get('format') == 'json'
+        if req.url.path == '/nextcloud/ocs/v2.php/apps/files_sharing/api/v1/remote_shares':
+            assert incoming and 'shared_with_me' not in req.url.params
+            return ocs(remote_shares) if remote_available else httpx.Response(404)
+        assert req.url.path == '/nextcloud/ocs/v2.php/apps/files_sharing/api/v1/shares'
+        assert (req.url.params.get('shared_with_me') == 'true') == incoming
+        return ocs(incoming_shares if incoming else local_shares)
+
+    state['browse_upstream'] = upstream
+    before = len(state['requests'])
+
+    response = client.get('/list', params={'view': view})
+
+    assert response.status_code == 200, response.text
+    items = response.json()['items']
+    assert len(items) == len(expected)
+    assert {item['path']: item['type'] for item in items} == expected
+    assert 'private-token' not in response.text
+    assert 'private-remote-token' not in response.text
+    assert '/Stale target' not in response.text
+    endpoints = [req.url.path.rsplit('/', 1)[-1] for req in state['requests'][before:]]
+    assert endpoints == (['shares', 'remote_shares'] if incoming else ['shares'])
+    if remote_available:
+        remote_file = next(item for item in items if item['path'] == '/Cloud/report.txt')
+        assert remote_file['size'] == 72
+        assert remote_file['modified']
+
+
+@pytest.mark.parametrize('params', [
+    {'view': 'arbitrary'},
+    {'view': 'favorites', 'path': '/Somewhere'},
+    {'view': 'all', 'tag': '104'},
+    {'view': 'tags', 'tag': '<invalid/>'},
+    {'view': 'tags', 'tag': '-1'},
+    {'view': 'personal', 'path': '/../other'},
+])
+def test_invalid_view_inputs_never_call_nextcloud(setup, params):
+    """Reject invalid views, paths and tag IDs before any upstream request."""
+    client, state, _ = setup
+    connect(client)
+    before = len(state['requests'])
+    assert client.get('/list', params=params).status_code in (400, 422)
+    assert len(state['requests']) == before
+
+
+def test_view_cannot_bypass_mailbox_session_or_connection(setup):
+    """Scope every sidebar query to the active linked SOGo mailbox."""
+    client, state, _ = setup
+    connect(client)
+    before = len(state['requests'])
+    assert client.get('/list', params={'view': 'tags'}, headers={'Cookie': ''}).status_code == 401
+    assert client.get('/list', params={'view': 'recent'}, headers=BOB).status_code == 409
+    assert len(state['requests']) == before
 
 
 def test_attachment_size_and_redirect(setup):
@@ -470,13 +797,33 @@ def test_share_warns_when_creation_is_uncertain(setup, outcome):
 
 
 def test_xml_entity_rejected():
-    from fastapi import HTTPException
     with pytest.raises(HTTPException):
         parse_listing(b'<!DOCTYPE x [<!ENTITY x "a">]><x>&x;</x>', '/', NC+'/remote.php/dav/files/alice/')
 
 
 def test_non_folder_listing_rejected():
-    from fastapi import HTTPException
     with pytest.raises(HTTPException) as exc:
         parse_listing(listing(xml_entry(ROOT+'file')), '/file', NC+'/remote.php/dav/files/alice/')
     assert exc.value.status_code == 404
+
+
+def test_dav_search_results_deduplicate_without_reordering():
+    """Keep the first successful result for a path returned more than once."""
+    xml = listing(
+        xml_entry(ROOT + 'Parent/denied.txt', status='403 Forbidden'),
+        xml_entry(ROOT + 'Parent/Z.txt', size='19'),
+        xml_entry(ROOT + 'Parent/A.txt', size='14'),
+        xml_entry('https://cloud.example.test' + ROOT + 'Parent/Z.txt', size='999'),
+    )
+    results = parse_search_results(xml, NC + '/remote.php/dav/files/alice/')
+    assert [(item['path'], item['size']) for item in results] == [
+        ('/Parent/Z.txt', 19), ('/Parent/A.txt', 14),
+    ]
+
+
+@pytest.mark.parametrize('bad_id', [False, '104', -1, 0, 10**19])
+def test_filter_report_validates_tag_id_at_helper_boundary(bad_id):
+    """Validate tag identifiers before any value is included in XML."""
+    with pytest.raises(HTTPException) as failure:
+        filter_report(bad_id)
+    assert failure.value.status_code == 400

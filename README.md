@@ -1,6 +1,13 @@
 # SOGo Files integration
 
-Adds a Files tab to SOGo 5.12.4 and an **Attach from Files** action in the composer. Users connect an account on the existing Nextcloud server with Login Flow v2, browse files and directories with breadcrumbs, download files, create sharing links, and attach files to messages. Nextcloud enforces its file permissions and sharing policy. SOGo uploads attachments to the selected draft and sends mail through its existing transport.
+Adds a Files tab to SOGo 5.12.4 and an **Attach from Files** action in the composer. The Files sidebar uses SOGo’s theme and offers All files, Personal files, Recent, Favorites, Shares, Team folders, Tags, and an expandable Folder tree. Users connect their Nextcloud account with Login Flow v2, browse directories, download files, create sharing links, and attach files to messages. Nextcloud enforces file permissions and sharing policy. SOGo uploads attachments to the selected draft and sends mail through its existing transport.
+
+Recent lists up to 100 files and empty folders from the last 14 days. It uses
+upload and modification activity where the server supports it, with a
+modified-date fallback. Team folders lists the group mounts visible to the
+linked user when the Nextcloud Team folders app is enabled. Tags lists visible
+system tags. Shares lists existing incoming, outgoing, and public-link shares
+as file entries.
 
 ## Authentication and account linking
 

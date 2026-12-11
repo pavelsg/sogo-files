@@ -4,6 +4,8 @@
   if (window.__sogoFilesLoaded) return;
   window.__sogoFilesLoaded = true;
   const API = '/SOGo/files-api';
+  // Nextcloud's mark from nextcloud/server, core/img/logo/logo.svg.
+  const NEXTCLOUD_MARK = 'm128 7c-25.871 0-47.817 17.485-54.713 41.209-5.9795-12.461-18.642-21.209-33.287-21.209-20.304 0-37 16.696-37 37s16.696 37 37 37c14.645 0 27.308-8.7481 33.287-21.209 6.8957 23.724 28.842 41.209 54.713 41.209s47.817-17.485 54.713-41.209c5.9795 12.461 18.642 21.209 33.287 21.209 20.304 0 37-16.696 37-37s-16.696-37-37-37c-14.645 0-27.308 8.7481-33.287 21.209-6.8957-23.724-28.842-41.209-54.713-41.209zm0 22c19.46 0 35 15.54 35 35s-15.54 35-35 35-35-15.54-35-35 15.54-35 35-35zm-88 20c8.4146 0 15 6.5854 15 15s-6.5854 15-15 15-15-6.5854-15-15 6.5854-15 15-15zm176 0c8.4146 0 15 6.5854 15 15s-6.5854 15-15 15-15-6.5854-15-15 6.5854-15 15-15z';
   const SHARE_OUTCOME_UNKNOWN = 'Nextcloud may have created the link. Check sharing settings in Nextcloud before retrying.';
   // SOGo loads this script from its static WebServerResources directory.
   const script = document.currentScript;
@@ -14,6 +16,12 @@
 
   const NAV = '.sg-toolbar-group-last';
   const INPUT = '#mailEditor input#fileInput[type="file"]';
+  const NARROW = window.matchMedia('(max-width: 760px)');
+  const VIEWS = {
+    all: 'All files', personal: 'Personal files', recent: 'Recent', favorites: 'Favorites',
+    'shared-with-you': 'Shared with you', 'shared-by-you': 'Shared by you', 'shared-by-link': 'Shared by link',
+    'team-folders': 'Team folders', tags: 'Tags', 'folder-tree': 'Folder tree'
+  };
   let active = null;
 
   function el(tag, text, cls) {
@@ -28,12 +36,57 @@
     b.addEventListener('click', event => { event.preventDefault(); event.stopPropagation(); fn(event); });
     return b;
   }
+  // Filled 24px Material Icons from Google's material-design-icons repository (Apache-2.0).
+  const ICONS = {
+    folder: 'M10 4H4c-1.1 0-1.99.9-1.99 2L2 18c0 1.1.9 2 2 2h16c1.1 0 2-.9 2-2V8c0-1.1-.9-2-2-2h-8l-2-2z',
+    person: 'M12 12c2.21 0 4-1.79 4-4s-1.79-4-4-4-4 1.79-4 4 1.79 4 4 4zm0 2c-2.67 0-8 1.34-8 4v2h16v-2c0-2.66-5.33-4-8-4z',
+    history: 'M13 3c-4.97 0-9 4.03-9 9H1l3.89 3.89.07.14L9 12H6c0-3.87 3.13-7 7-7s7 3.13 7 7-3.13 7-7 7c-1.93 0-3.68-.79-4.94-2.06l-1.42 1.42C8.27 19.99 10.51 21 13 21c4.97 0 9-4.03 9-9s-4.03-9-9-9zm-1 5v5l4.28 2.54.72-1.21-3.5-2.08V8H12z',
+    star: 'M12 17.27 18.18 21l-1.64-7.03L22 9.24l-7.19-.61L12 2 9.19 8.63 2 9.24l5.46 4.73L5.82 21z',
+    people: 'M16 11c1.66 0 2.99-1.34 2.99-3S17.66 5 16 5c-1.66 0-3 1.34-3 3s1.34 3 3 3zm-8 0c1.66 0 2.99-1.34 2.99-3S9.66 5 8 5C6.34 5 5 6.34 5 8s1.34 3 3 3zm0 2c-2.33 0-7 1.17-7 3.5V19h14v-2.5c0-2.33-4.67-3.5-7-3.5zm8 0c-.29 0-.62.02-.97.05 1.16.84 1.97 1.97 1.97 3.45V19h6v-2.5c0-2.33-4.67-3.5-7-3.5z',
+    folder_shared: 'M20 6h-8l-2-2H4c-1.1 0-1.99.9-1.99 2L2 18c0 1.1.9 2 2 2h16c1.1 0 2-.9 2-2V8c0-1.1-.9-2-2-2zm-5 3c1.1 0 2 .9 2 2s-.9 2-2 2-2-.9-2-2 .9-2 2-2zm4 8h-8v-1c0-1.33 2.67-2 4-2s4 .67 4 2v1z',
+    label: 'M17.63 5.84C17.27 5.33 16.67 5 16 5L5 5.01C3.9 5.01 3 5.9 3 7v10c0 1.1.9 1.99 2 1.99L16 19c.67 0 1.27-.33 1.63-.84L22 12l-4.37-6.16z',
+    account_tree: 'M22 11V3h-7v3H9V3H2v8h7V8h2v10h4v3h7v-8h-7v3h-2V8h2v3z',
+    chevron_right: 'M10 6L8.59 7.41 13.17 12l-4.58 4.59L10 18l6-6z',
+    menu: 'M3 18h18v-2H3v2zm0-5h18v-2H3v2zm0-7v2h18V6H3z',
+    refresh: 'M17.65 6.35C16.2 4.9 14.21 4 12 4c-4.42 0-7.99 3.58-7.99 8s3.57 8 7.99 8c3.73 0 6.84-2.55 7.73-6h-2.08c-.82 2.33-3.04 4-5.65 4-3.31 0-6-2.69-6-6s2.69-6 6-6c1.66 0 3.14.69 4.22 1.78L13 11h7V4l-2.35 2.35z',
+    settings: 'M19.14,12.94c0.04-0.3,0.06-0.61,0.06-0.94c0-0.32-0.02-0.64-0.07-0.94l2.03-1.58c0.18-0.14,0.23-0.41,0.12-0.61 l-1.92-3.32c-0.12-0.22-0.37-0.29-0.59-0.22l-2.39,0.96c-0.5-0.38-1.03-0.7-1.62-0.94L14.4,2.81c-0.04-0.24-0.24-0.41-0.48-0.41 h-3.84c-0.24,0-0.43,0.17-0.47,0.41L9.25,5.35C8.66,5.59,8.12,5.92,7.63,6.29L5.24,5.33c-0.22-0.08-0.47,0-0.59,0.22L2.74,8.87 C2.62,9.08,2.66,9.34,2.86,9.48l2.03,1.58C4.84,11.36,4.8,11.69,4.8,12s0.02,0.64,0.07,0.94l-2.03,1.58 c-0.18,0.14-0.23,0.41-0.12,0.61l1.92,3.32c0.12,0.22,0.37,0.29,0.59,0.22l2.39-0.96c0.5,0.38,1.03,0.7,1.62,0.94l0.36,2.54 c0.05,0.24,0.24,0.41,0.48,0.41h3.84c0.24,0,0.44-0.17,0.47-0.41l0.36-2.54c0.59-0.24,1.13-0.56,1.62-0.94l2.39,0.96 c0.22,0.08,0.47,0,0.59-0.22l1.92-3.32c0.12-0.22,0.07-0.47-0.12-0.61L19.14,12.94z M12,15.6c-1.98,0-3.6-1.62-3.6-3.6 s1.62-3.6,3.6-3.6s3.6,1.62,3.6,3.6S13.98,15.6,12,15.6z'
+  };
+
+  /** Create a decorative SVG without requiring an icon font or a network request. */
+  function svgIcon(pathData, viewBox, cls) {
+    const namespace = 'http://www.w3.org/2000/svg';
+    const svg = document.createElementNS(namespace, 'svg');
+    const path = document.createElementNS(namespace, 'path');
+    svg.setAttribute('viewBox', viewBox);
+    svg.setAttribute('class', cls);
+    svg.setAttribute('aria-hidden', 'true');
+    svg.setAttribute('focusable', 'false');
+    path.setAttribute('d', pathData);
+    svg.append(path);
+    return svg;
+  }
+
+  /** Create a Material icon using the standard 24 by 24 view box. */
+  function materialIcon(name, cls = '') {
+    return svgIcon(ICONS[name], '0 0 24 24', `sf-material-icon ${cls}`);
+  }
+
+  /** Create a compact toolbar button with a screen-reader label. */
+  function iconButton(label, icon, fn, cls = '') {
+    const node = button(undefined, fn, `sf-icon-button ${cls}`);
+    node.setAttribute('aria-label', label);
+    node.title = label;
+    node.append(materialIcon(icon));
+    return node;
+  }
+
   function url(endpoint, path) {
     return API + endpoint + (path === undefined ? '' : '?' + new URLSearchParams({path}));
   }
-  async function call(endpoint, method = 'GET', body) {
+  /** Call the authenticated SOGo Files bridge and preserve upstream errors. */
+  async function call(endpoint, method = 'GET', body, signal) {
     const res = await fetch(API + endpoint, {
-      method, credentials: 'same-origin', redirect: 'error', cache: 'no-store',
+      method, signal, credentials: 'same-origin', redirect: 'error', cache: 'no-store',
       headers: {'X-SOGo-Files': '1', ...(body !== undefined ? {'Content-Type':'application/json'} : {})},
       ...(body !== undefined ? {body: JSON.stringify(body)} : {})
     });
@@ -45,6 +98,14 @@
       throw new Error(`Request failed (${res.status}). Check your SOGo session.`);
     }
     return res.json();
+  }
+
+  /** Request a view or folder using the user's existing connection. */
+  function list(path, view = 'all', tag = null, signal) {
+    const params = new URLSearchParams({path});
+    if (view !== 'all' && view !== 'folder-tree') params.set('view', view);
+    if (tag) params.set('tag', tag.id);
+    return call('/list?' + params, 'GET', undefined, signal);
   }
   function size(bytes) {
     if (bytes == null) return '';
@@ -62,19 +123,81 @@
     s.status.textContent = message;
     s.status.classList.toggle('sf-error', error);
   }
+  /** Close Files and return focus to the control that opened it. */
   function close() {
     if (!active) return;
     const s = active;
     active = null;
+    s.listRequest?.abort();
+    for (const request of s.treeRequests ?? []) request.abort();
     s.root.remove();
     s.trigger?.setAttribute('aria-expanded', 'false');
     if (s.trigger?.isConnected) s.trigger.focus();
   }
+  /** Align the Files workspace with the native top bar and desktop rail. */
   function layout(s) {
     if (!valid(s) || s.input) return;
     const toolbar = s.trigger.closest('md-toolbar') || s.trigger.closest(NAV);
     if (toolbar) s.root.style.top = `${Math.max(0, toolbar.getBoundingClientRect().bottom)}px`;
+    const width = s.nativeSidebar ? Number.parseFloat(getComputedStyle(s.nativeSidebar).width) : 0;
+    // Measure a rendered rail only. Uninitialized host elements can span the whole page.
+    if (width > 0 && width < window.innerWidth / 2 && !NARROW.matches) {
+      s.root.style.setProperty('--sf-sidebar-width', `${width}px`);
+    }
+    else s.root.style.removeProperty('--sf-sidebar-width');
   }
+
+  /** Read the active SOGo theme and user identity from its native sidebar. */
+  function styleFromHost(s) {
+    const native = document.querySelector('md-sidenav.md-sidenav-left');
+    const toolbar = native?.querySelector(':scope > md-toolbar');
+    const content = native?.querySelector(':scope > md-content');
+    const selected = content?.querySelector('md-list-item.sg-selected, md-list-item.md-bg');
+    const rightPane = document.querySelector('main .view-list md-content, main md-content.view-list');
+    const name = toolbar?.querySelector('.sg-md-title');
+    const email = toolbar?.querySelector('.md-caption');
+    s.nativeSidebar = native;
+    const tokens = [
+      [toolbar, 'backgroundColor', '--sf-sidebar-header'],
+      [toolbar, 'color', '--sf-sidebar-header-text'],
+      [content, 'backgroundColor', '--sf-sidebar-background'],
+      [content, 'color', '--sf-sidebar-text'],
+      [selected, 'backgroundColor', '--sf-selected'],
+      [selected, 'color', '--sf-selected-text'],
+      [name, 'fontSize', '--sf-name-size'],
+      [name, 'fontWeight', '--sf-name-weight'],
+      [name, 'lineHeight', '--sf-name-line-height'],
+      [email, 'fontSize', '--sf-email-size'],
+      [email, 'fontWeight', '--sf-email-weight'],
+      [email, 'lineHeight', '--sf-email-line-height'],
+      [rightPane, 'backgroundColor', '--sf-bg'],
+      [rightPane, 'color', '--sf-fg']
+    ];
+    for (const [source, property, token] of tokens) {
+      if (!source) continue;
+      const style = window.getComputedStyle(source)[property];
+      if (style && style !== 'transparent' && style !== 'rgba(0, 0, 0, 0)') {
+        s.root.style.setProperty(token, style);
+      }
+    }
+
+    const displayName = name?.textContent.trim();
+    const address = email?.textContent.trim();
+    if (displayName) s.identity.textContent = displayName;
+    if (address) s.identity.after(el('p', address, 'md-caption sf-sidebar-email'));
+
+    const preferences = toolbar?.querySelector('a.md-icon-button[href]:not(.ng-hide)');
+    if (preferences?.origin === window.location.origin) {
+      const link = el('a', undefined, 'md-button md-icon-button sf-preferences');
+      link.href = preferences.href;
+      link.setAttribute('aria-label', 'Preferences');
+      link.title = 'Preferences';
+      link.append(materialIcon('settings'));
+      s.sidebarHeader.append(link);
+    }
+  }
+
+  /** Construct the Files workspace while preserving the original composer picker. */
   function open(trigger, input = null) {
     if (active && active.trigger === trigger) { close(); return; }
     close();
@@ -83,9 +206,9 @@
     root.setAttribute('aria-label', input ? 'Attach from Nextcloud' : 'Nextcloud files');
     const header = el('header', undefined, 'sf-header');
     const title = el('h2', input ? 'Attach from Files' : 'Files');
+    title.tabIndex = -1;
     const account = el('span', '', 'sf-account');
     const closeButton = button('Close', close);
-    header.append(title, account, closeButton);
     const controls = el('div', undefined, 'sf-controls');
     const crumbs = el('nav', undefined, 'sf-crumbs');
     crumbs.setAttribute('aria-label', 'File path');
@@ -95,46 +218,240 @@
     const body = el('div', undefined, 'sf-body');
     const shareBox = el('div', undefined, 'sf-share');
     shareBox.hidden = true;
-    root.append(header, controls, crumbs, status, shareBox, body);
+    const s = {
+      root, trigger, input, account, controls, crumbs, status, body, shareBox,
+      path: '/', view: 'all', tag: null, seq: 0, busy: false, limit: 0, flow: 0, connected: false
+    };
+    if (input) {
+      header.append(title, account, closeButton);
+      root.append(header, controls, crumbs, status, shareBox, body);
+    } else {
+      const surface = el('div', undefined, 'sf-surface');
+      const drawer = iconButton('Browse file views', 'menu', () => setSidebarOpen(s, !s.drawerOpen), 'sf-drawer-button');
+      drawer.setAttribute('aria-controls', 'sf-sidebar');
+      drawer.setAttribute('aria-expanded', 'false');
+      s.drawer = drawer;
+      composeSidebar(s);
+      title.classList.add('sf-screen-reader');
+      header.append(drawer, crumbs, controls, closeButton);
+      surface.append(header, status, shareBox, body);
+      root.append(title, s.sidebar, surface);
+      breadcrumbs(s);
+      styleFromHost(s);
+    }
     const composer = input?.closest('#mailEditor');
     if (input && !composer) return;
     (composer || document.body).append(root);
-    const s = {root, trigger, input, account, controls, crumbs, status, body, shareBox, path:'/', seq:0, busy:false, limit:0, flow:0};
     active = s;
     trigger.setAttribute('aria-expanded', 'true');
     layout(s);
-    closeButton.focus();
+    (input ? closeButton : title).focus();
     refresh(s);
   }
+
+  /** Update the navigation drawer and its disclosure control together. */
+  function setSidebarOpen(s, open) {
+    s.drawerOpen = open;
+    s.sidebar.classList.toggle('sf-sidebar-open', open);
+    s.drawer.setAttribute('aria-expanded', String(open));
+  }
+
+  /** Select a sidebar destination and return focus from the narrow drawer. */
+  function selectView(s, view, path = '/') {
+    if (NARROW.matches && s.drawerOpen) {
+      setSidebarOpen(s, false);
+      s.drawer.focus();
+    }
+    browse(s, path, view, null);
+  }
+
+  /** Create a sidebar row, optionally displaying a section disclosure. */
+  function navigationButton(label, fn, icon, disclosure = false) {
+    const row = button(label, fn, 'sf-view');
+    if (icon) row.prepend(materialIcon(icon));
+    if (disclosure) row.append(materialIcon('chevron_right', 'sf-view-chevron'));
+    return row;
+  }
+
+  /** Toggle a list's visibility and report its state on the trigger. */
+  function toggleGroup(toggle, group) {
+    toggle.setAttribute('aria-expanded', String(group.hidden));
+    group.hidden = !group.hidden;
+    return !group.hidden;
+  }
+
+  /** Build the Files navigation with separate disclosure controls for folders. */
+  function composeSidebar(s) {
+    const sidebar = el('aside', undefined, 'sf-sidebar md-whiteframe-z1');
+    sidebar.id = 'sf-sidebar';
+    const header = el('div', undefined, 'sf-sidebar-account');
+    const identity = el('div', undefined, 'sf-sidebar-identity');
+    s.identity = el('p', 'Files', 'sg-md-title sf-sidebar-name');
+    identity.append(s.identity);
+    header.append(identity);
+    s.account.classList.add('sf-sidebar-connection');
+    s.account.textContent = 'Nextcloud';
+    const views = el('nav', undefined, 'sf-views');
+    views.setAttribute('aria-label', 'Files views');
+    s.sidebar = sidebar;
+    s.sidebarHeader = header;
+    s.views = views;
+
+    const addView = (view, icon, container = views) => {
+      const control = navigationButton(VIEWS[view], () => selectView(s, view), icon);
+      control.dataset.view = view;
+      control.disabled = true;
+      container.append(control);
+    };
+    addView('all', 'folder');
+    addView('personal', 'person');
+    addView('recent', 'history');
+    addView('favorites', 'star');
+
+    const shareGroup = el('div', undefined, 'sf-view-group');
+    shareGroup.hidden = true;
+    shareGroup.id = 'sf-share-views';
+    const shares = navigationButton('Shares', () => toggleGroup(shares, shareGroup), 'people', true);
+    shares.setAttribute('aria-controls', shareGroup.id);
+    shares.setAttribute('aria-expanded', 'false');
+    shares.disabled = true;
+    for (const view of ['shared-with-you', 'shared-by-you', 'shared-by-link']) addView(view, null, shareGroup);
+    views.append(shares, shareGroup);
+
+    addView('team-folders', 'folder_shared');
+    addView('tags', 'label');
+    const tree = el('ul', undefined, 'sf-tree');
+    tree.id = 'sf-folder-tree';
+    tree.hidden = true;
+    const treeToggle = navigationButton('Folder tree', () => {
+      if (toggleGroup(treeToggle, tree)) loadTree(s, tree, '/');
+    }, 'account_tree', true);
+    treeToggle.setAttribute('aria-controls', tree.id);
+    treeToggle.setAttribute('aria-expanded', 'false');
+    treeToggle.disabled = true;
+    s.tree = tree;
+    s.treeRequests = new Set();
+    views.append(treeToggle, tree);
+    sidebar.append(header, s.account, views);
+    updateSelection(s);
+  }
+
+  /** Apply the current-page marker to the view or folder actually displayed. */
+  function updateSelection(s) {
+    if (!s.views) return;
+    for (const control of s.views.querySelectorAll('[data-view]')) {
+      const selected = control.dataset.view === s.view &&
+        (s.view !== 'folder-tree' || control.dataset.path === s.path);
+      if (selected) control.setAttribute('aria-current', 'page');
+      else control.removeAttribute('aria-current');
+    }
+  }
+
+  /** Add a lazily expanded directory with independent browse and toggle controls. */
+  function treeFolder(s, item) {
+    const branch = el('li');
+    const row = el('div', undefined, 'sf-tree-row');
+    const children = el('ul', undefined, 'sf-tree');
+    children.hidden = true;
+    const toggle = iconButton(`Expand ${item.name}`, 'chevron_right', () => {
+      const expanded = toggleGroup(toggle, children);
+      const label = `${expanded ? 'Collapse' : 'Expand'} ${item.name}`;
+      toggle.setAttribute('aria-label', label);
+      toggle.title = label;
+      if (expanded) loadTree(s, children, item.path);
+    }, 'sf-tree-toggle');
+    toggle.setAttribute('aria-expanded', 'false');
+    const name = navigationButton(item.name, () => selectView(s, 'folder-tree', item.path), 'folder');
+    name.dataset.view = 'folder-tree';
+    name.dataset.path = item.path;
+    row.append(toggle, name);
+    branch.append(row, children);
+    return branch;
+  }
+
+  /** List child folders on demand and ignore superseded branch requests. */
+  async function loadTree(s, branch, path) {
+    if (!s.connected || branch.dataset.state === 'loading' || branch.dataset.state === 'loaded') return;
+    const loading = el('li', 'Loading folders…', 'sf-tree-message');
+    const request = new AbortController();
+    s.treeRequests.add(request);
+    branch.dataset.state = 'loading';
+    branch.replaceChildren(loading);
+    const current = () => valid(s) && s.connected && branch.isConnected && branch.contains(loading);
+    try {
+      const data = await list(path, 'all', null, request.signal);
+      if (!current()) return;
+      const children = data.items.filter(item => item.type === 'directory');
+      branch.replaceChildren(...children.map(item => treeFolder(s, item)));
+      if (children.length === 0) branch.append(el('li', 'No subfolders.', 'sf-tree-message'));
+      branch.dataset.state = 'loaded';
+      updateSelection(s);
+    } catch (e) {
+      if (!current()) return;
+      branch.dataset.state = 'error';
+      loading.textContent = e.message;
+      loading.classList.add('sf-error');
+      loading.setAttribute('role', 'status');
+    } finally {
+      s.treeRequests.delete(request);
+    }
+  }
+
+  /** Drop cached branches so refresh reflects folders changed in Nextcloud. */
+  function resetTree(s) {
+    if (!s.tree) return;
+    for (const request of s.treeRequests) request.abort();
+    s.treeRequests.clear();
+    s.tree.replaceChildren();
+    delete s.tree.dataset.state;
+    if (!s.tree.hidden) loadTree(s, s.tree, '/');
+  }
+
+  /** Load the connection and show either browsing or authorization controls. */
   async function refresh(s) {
     const version = ++s.seq;
+    s.listRequest?.abort();
     tell(s, 'Checking connection…');
     try {
       const st = await call('/status');
       if (!valid(s) || version !== s.seq) return;
+      s.connected = st.connected;
       s.limit = st.attachmentMaxBytes;
-      s.account.textContent = st.connected ? `Connected as ${st.account}` : '';
+      s.account.textContent = st.connected ? `Connected as ${st.account}` : (s.input ? '' : 'Nextcloud');
       s.controls.replaceChildren();
       s.body.replaceChildren();
-      s.crumbs.replaceChildren();
       s.shareBox.hidden = true;
+      if (s.views) {
+        resetTree(s);
+        for (const control of s.views.querySelectorAll('button')) control.disabled = !s.connected;
+      }
       if (!st.connected) {
         tell(s, 'Connect your Nextcloud account to browse files.');
         s.controls.append(button('Connect Nextcloud', () => connect(s), 'sf-primary'));
         return;
       }
-      s.controls.append(button('Refresh', () => browse(s, s.path)), button('Disconnect', () => disconnect(s)));
+      const reload = () => { resetTree(s); browse(s); };
+      const refreshButton = s.input ? button('Refresh', reload) : iconButton('Refresh', 'refresh', reload);
+      s.controls.append(refreshButton, button('Disconnect', () => disconnect(s)));
       if (s.input) s.controls.append(el('span', `Attachment limit: ${size(s.limit)} per file`, 'sf-muted'));
-      await browse(s, s.path);
-    } catch (e) { tell(s, e.message, true); }
+      await browse(s);
+    } catch (e) {
+      if (valid(s) && version === s.seq) tell(s, e.message, true);
+    }
   }
+  /** Disconnect the Nextcloud account and reset the Files view after success. */
   async function disconnect(s) {
     if (!confirm('Disconnect this Nextcloud account?')) return;
     try {
       ++s.flow;
       const result = await call('/disconnect', 'POST');
       if (valid(s)) {
+        s.connected = false;
         s.path = '/';
+        s.view = 'all';
+        s.tag = null;
+        breadcrumbs(s);
+        updateSelection(s);
         await refresh(s);
         if (result.revokedInNextcloud === false) {
           tell(s, 'Disconnected. Revoke the app password in Nextcloud security settings.', true);
@@ -166,40 +483,97 @@
       if (valid(s) && flow === s.flow) { await refresh(s); tell(s, e.message, true); }
     } finally { if (flow === s.flow) s.busy = false; }
   }
-  function breadcrumbs(s, path) {
-    s.crumbs.replaceChildren(button('All files', () => browse(s, '/')));
-    let full = '';
-    for (const piece of path.split('/').filter(Boolean)) {
-      full += '/' + piece;
-      const target = full;
-      s.crumbs.append(el('span', '›'), button(piece, () => browse(s, target)));
+  /** Render the current view and ancestry with only usable ancestors as links. */
+  function breadcrumbs(s) {
+    const rootLabel = VIEWS[s.view];
+    const goTo = path => browse(s, path, s.view, null);
+    const root = s.input || s.path !== '/' || s.tag
+      ? button(rootLabel, () => goTo('/'))
+      : el('span', rootLabel, 'sf-current-crumb');
+    s.crumbs.replaceChildren(root);
+    const append = (name, path) => {
+      s.crumbs.append(materialIcon('chevron_right', 'sf-crumb-chevron'));
+      const current = path === s.path;
+      const crumb = current ? el('span', name, 'sf-current-crumb') : button(name, () => goTo(path));
+      if (current) crumb.setAttribute('aria-current', 'location');
+      s.crumbs.append(crumb);
+    };
+    if (s.tag) append(s.tag.name, s.path);
+    let path = '';
+    for (const part of s.path.split('/').filter(Boolean)) {
+      path += '/' + part;
+      append(part, path);
     }
   }
-  async function browse(s, path) {
-    if (!valid(s)) return;
+
+  /** Replace the current listing and cancel navigation that can no longer be shown. */
+  async function browse(s, path = s.path, view = s.view, tag = s.tag) {
+    if (!valid(s) || !s.connected) return;
     const version = ++s.seq;
+    s.listRequest?.abort();
+    const request = new AbortController();
+    s.listRequest = request;
+    s.view = view;
+    s.path = path;
+    s.tag = tag;
     s.shareBox.hidden = true;
+    s.shareBox.replaceChildren();
     s.body.replaceChildren();
+    s.body.setAttribute('aria-busy', 'true');
+    breadcrumbs(s);
+    updateSelection(s);
     tell(s, 'Loading files…');
     try {
-      const data = await call('/list?' + new URLSearchParams({path}));
+      const data = await list(path, view, tag, request.signal);
       if (!valid(s) || s.seq !== version) return;
       s.path = data.path;
-      breadcrumbs(s, s.path);
-      render(s, data.items);
-      tell(s, `${data.items.length} item${data.items.length === 1 ? '' : 's'}`);
+      breadcrumbs(s);
+      updateSelection(s);
+      const isTagIndex = s.view === 'tags' && !s.tag;
+      if (isTagIndex) renderTags(s, data.tags);
+      else render(s, data.items);
+      const count = isTagIndex ? data.tags.length : data.items.length;
+      const unit = isTagIndex ? 'tag' : 'item';
+      tell(s, `${count} ${unit}${count === 1 ? '' : 's'}`);
     } catch (e) {
       if (valid(s) && s.seq === version) tell(s, e.message, true);
+    } finally {
+      if (valid(s) && s.seq === version) {
+        s.body.removeAttribute('aria-busy');
+        s.listRequest = null;
+      }
     }
   }
+
+  /** Display system tags as choices for the tagged-files listing. */
+  function renderTags(s, tags) {
+    if (!tags.length) {
+      s.body.append(el('p', 'No tags available.', 'sf-muted'));
+      return;
+    }
+    const rows = el('ul', undefined, 'sf-tag-list');
+    for (const tag of tags) {
+      const row = el('li');
+      const choice = navigationButton(tag.name, () => browse(s, '/', 'tags', tag), 'label');
+      row.append(choice);
+      rows.append(row);
+    }
+    s.body.append(rows);
+  }
+
   function downloadLink(item, text='Download') {
     const a = el('a', text, 'md-button sf-button');
     a.href = url('/download', item.path);
     a.download = item.name; a.rel = 'noreferrer';
     return a;
   }
+  /** Render the file listing with actions appropriate to its entry point. */
   function render(s, items) {
-    if (!items.length) { s.body.append(el('p', 'This folder is empty.', 'sf-muted')); return; }
+    if (!items.length) {
+      const folder = ['all', 'personal', 'folder-tree'].includes(s.view);
+      s.body.append(el('p', folder ? 'This folder is empty.' : 'No files to show.', 'sf-muted'));
+      return;
+    }
     const table = el('table', undefined, 'sf-table');
     const head = el('thead'); const tr = el('tr');
     for (const name of ['Name', 'Size', 'Modified', 'Actions']) tr.append(el('th', name));
@@ -211,7 +585,10 @@
       const icon = el('span', dir ? 'folder' : 'insert_drive_file', 'material-icons sf-icon');
       icon.setAttribute('aria-hidden', 'true');
       name.append(icon);
-      if (dir) name.append(button(item.name, () => browse(s, item.path), 'sf-name'));
+      if (dir) {
+        const view = ['personal', 'folder-tree'].includes(s.view) ? s.view : 'all';
+        name.append(button(item.name, () => browse(s, item.path, view, null), 'sf-name'));
+      }
       else name.append(el('span', item.name, 'sf-filename'));
       const actions = el('td', undefined, 'sf-actions');
       if (!dir) actions.append(downloadLink(item));
@@ -226,8 +603,10 @@
     }
     table.append(rows); s.body.append(table);
   }
+  /** Present the public-link form for the selected file or folder. */
   function shareForm(s, item) {
     s.shareBox.hidden = false;
+    const version = s.seq;
     const box = s.shareBox;
     box.replaceChildren(el('strong', `Create public read-only link for ${item.name}`), el('p', 'Anyone with the link can access the file until expiry, subject to Nextcloud policy. Use a password for sensitive files.'));
     const daysLabel = el('label', 'Expires in days ');
@@ -242,7 +621,7 @@
       try {
         const result = await call('/share', 'POST', {path:item.path, days:Number(days.value), password:pw.value || null});
         if (typeof result?.url !== 'string' || !result.url) throw new Error(SHARE_OUTCOME_UNKNOWN);
-        if (!valid(s)) return;
+        if (!valid(s) || version !== s.seq) return;
         if (!box.contains(submit)) { tell(s, 'Link created. Manage it in Nextcloud if needed.'); return; }
         const input = el('input'); input.type = 'text'; input.readOnly = true; input.value = result.url;
         const copy = button('Copy link', async () => {
@@ -253,7 +632,7 @@
         tell(s, 'Manage or revoke this link in Nextcloud.');
       } catch (e) {
         const detail = e instanceof TypeError || e instanceof SyntaxError ? SHARE_OUTCOME_UNKNOWN : e.message;
-        tell(s, detail, true);
+        if (version === s.seq) tell(s, detail, true);
       }
       finally { pw.value = ''; submit.disabled = false; }
     }, 'sf-primary');
@@ -292,14 +671,16 @@
     } catch (e) { tell(s, `${e.message} You can still download and attach manually.`, true); }
     finally { s.busy = false; trigger.disabled = false; }
   }
+  /** Add the Files toolbar button and composer action to rendered SOGo views. */
   function inject() {
     if (active && (!active.root.isConnected || !active.trigger.isConnected || (active.input && !active.input.isConnected))) close();
     for (const nav of document.querySelectorAll(NAV)) {
       if (nav.querySelector('.sf-nav')) continue;
-      const b = button('Files', () => open(b), 'sf-nav');
+      const b = button(undefined, () => open(b), 'md-icon-button sf-nav');
+      b.setAttribute('aria-label', 'Files');
       b.setAttribute('aria-expanded', 'false');
-      const icon = el('span', 'folder', 'material-icons sf-icon');
-      icon.setAttribute('aria-hidden', 'true'); b.prepend(icon);
+      b.title = 'Files';
+      b.append(svgIcon(NEXTCLOUD_MARK, '0 0 256 128', 'sf-nextcloud-icon'));
       // Place after the mail icon when available; fallback to beginning of group.
       const mail = [...nav.children].find(n => n.querySelector('md-icon')?.textContent.trim() === 'email');
       if (mail) mail.after(b); else nav.prepend(b);
@@ -321,7 +702,13 @@
   if (document.body) start(); else document.addEventListener('DOMContentLoaded', start, {once:true});
   window.addEventListener('resize', () => { if (active) layout(active); });
   document.addEventListener('keydown', e => {
-    if (active && e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); close(); }
+    if (!active || e.key !== 'Escape') return;
+    e.preventDefault();
+    e.stopPropagation();
+    if (!active.input && NARROW.matches && active.drawerOpen) {
+      setSidebarOpen(active, false);
+      active.drawer.focus();
+    } else close();
   }, true);
   // Close the overlay when choosing a different SOGo module.
   document.addEventListener('click', e => {
