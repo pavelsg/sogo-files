@@ -18,6 +18,9 @@
   const NATIVE_MODULE_PATH = /\/(?:Mail|Contacts|Calendar)\/?$/;
   const INPUT = '#mailEditor input#fileInput[type="file"]';
   const NARROW = window.matchMedia('(max-width: 760px)');
+  const PREVIEW_IMAGE_TYPES = new Set(['image/png', 'image/jpeg', 'image/gif', 'image/webp']);
+  const PREVIEW_UNAVAILABLE = 'Preview is unavailable for this file.';
+  const MAX_PREVIEW_CANVAS_SIDE = 2048;
   const VIEWS = {
     all: 'All files', personal: 'Personal files', recent: 'Recent', favorites: 'Favorites',
     'shared-with-you': 'Shared with you', 'shared-by-you': 'Shared by you', 'shared-by-link': 'Shared by link',
@@ -48,6 +51,7 @@
     label: 'M17.63 5.84C17.27 5.33 16.67 5 16 5L5 5.01C3.9 5.01 3 5.9 3 7v10c0 1.1.9 1.99 2 1.99L16 19c.67 0 1.27-.33 1.63-.84L22 12l-4.37-6.16z',
     account_tree: 'M22 11V3h-7v3H9V3H2v8h7V8h2v10h4v3h7v-8h-7v3h-2V8h2v3z',
     chevron_right: 'M10 6L8.59 7.41 13.17 12l-4.58 4.59L10 18l6-6z',
+    arrow_back: 'M20 11H7.83l5.59-5.59L12 4l-8 8 8 8 1.41-1.41L7.83 13H20v-2z',
     menu: 'M3 18h18v-2H3v2zm0-5h18v-2H3v2zm0-7v2h18V6H3z',
     refresh: 'M17.65 6.35C16.2 4.9 14.21 4 12 4c-4.42 0-7.99 3.58-7.99 8s3.57 8 7.99 8c3.73 0 6.84-2.55 7.73-6h-2.08c-.82 2.33-3.04 4-5.65 4-3.31 0-6-2.69-6-6s2.69-6 6-6c1.66 0 3.14.69 4.22 1.78L13 11h7V4l-2.35 2.35z',
     settings: 'M19.14,12.94c0.04-0.3,0.06-0.61,0.06-0.94c0-0.32-0.02-0.64-0.07-0.94l2.03-1.58c0.18-0.14,0.23-0.41,0.12-0.61 l-1.92-3.32c-0.12-0.22-0.37-0.29-0.59-0.22l-2.39,0.96c-0.5-0.38-1.03-0.7-1.62-0.94L14.4,2.81c-0.04-0.24-0.24-0.41-0.48-0.41 h-3.84c-0.24,0-0.43,0.17-0.47,0.41L9.25,5.35C8.66,5.59,8.12,5.92,7.63,6.29L5.24,5.33c-0.22-0.08-0.47,0-0.59,0.22L2.74,8.87 C2.62,9.08,2.66,9.34,2.86,9.48l2.03,1.58C4.84,11.36,4.8,11.69,4.8,12s0.02,0.64,0.07,0.94l-2.03,1.58 c-0.18,0.14-0.23,0.41-0.12,0.61l1.92,3.32c0.12,0.22,0.37,0.29,0.59,0.22l2.39-0.96c0.5,0.38,1.03,0.7,1.62,0.94l0.36,2.54 c0.05,0.24,0.24,0.41,0.48,0.41h3.84c0.24,0,0.44-0.17,0.47-0.41l0.36-2.54c0.59-0.24,1.13-0.56,1.62-0.94l2.39,0.96 c0.22,0.08,0.47,0,0.59-0.22l1.92-3.32c0.12-0.22,0.07-0.47-0.12-0.61L19.14,12.94z M12,15.6c-1.98,0-3.6-1.62-3.6-3.6 s1.62-3.6,3.6-3.6s3.6,1.62,3.6,3.6S13.98,15.6,12,15.6z'
@@ -84,8 +88,16 @@
   function url(endpoint, path) {
     return API + endpoint + (path === undefined ? '' : '?' + new URLSearchParams({path}));
   }
-  /** Call the authenticated SOGo Files bridge and preserve upstream errors. */
-  async function call(endpoint, method = 'GET', body, signal) {
+  /**
+   * Request a response from the authenticated bridge and preserve its errors.
+   *
+   * @param {string} endpoint Path relative to the Files API prefix.
+   * @param {string=} method HTTP request method.
+   * @param {Object=} body JSON request payload, when required.
+   * @param {AbortSignal=} signal Cancellation signal for this request.
+   * @returns {Promise<Response>} Successful bridge response.
+   */
+  async function apiRequest(endpoint, method = 'GET', body, signal) {
     const res = await fetch(API + endpoint, {
       method, signal, credentials: 'same-origin', redirect: 'error', cache: 'no-store',
       headers: {'X-SOGo-Files': '1', ...(body !== undefined ? {'Content-Type':'application/json'} : {})},
@@ -98,7 +110,20 @@
       if (endpoint === '/share' && res.status >= 500) throw new Error(SHARE_OUTCOME_UNKNOWN);
       throw new Error(`Request failed (${res.status}). Check your SOGo session.`);
     }
-    return res.json();
+    return res;
+  }
+
+  /**
+   * Read the JSON response from a Files API endpoint.
+   *
+   * @param {string} endpoint Path relative to the Files API prefix.
+   * @param {string=} method HTTP request method.
+   * @param {Object=} body JSON request payload, when required.
+   * @param {AbortSignal=} signal Cancellation signal for this request.
+   * @returns {Promise<Object>} Parsed response payload.
+   */
+  async function call(endpoint, method, body, signal) {
+    return (await apiRequest(endpoint, method, body, signal)).json();
   }
 
   /** Request a view or folder using the user's existing connection. */
@@ -124,11 +149,12 @@
     s.status.textContent = message;
     s.status.classList.toggle('sf-error', error);
   }
-  /** Close Files and return focus to the control that opened it. */
+  /** Close Files and any preview, then focus the control that opened Files. */
   function close() {
     if (!active) return;
     const s = active;
     active = null;
+    closePreview(s);
     s.listRequest?.abort();
     for (const request of s.treeRequests ?? []) request.abort();
     s.root.remove();
@@ -247,16 +273,18 @@
     const status = el('div', '', 'sf-status');
     status.setAttribute('role', 'status');
     status.setAttribute('aria-live', 'polite');
+    const workarea = el('div', undefined, 'sf-workarea');
     const body = el('div', undefined, 'sf-body');
+    workarea.append(body);
     const shareBox = el('div', undefined, 'sf-share');
     shareBox.hidden = true;
     const s = {
-      root, trigger, input, account, controls, crumbs, status, body, shareBox,
+      root, trigger, input, account, controls, crumbs, status, workarea, body, shareBox,
       path: '/', view: 'all', tag: null, seq: 0, busy: false, limit: 0, flow: 0, connected: false
     };
     if (input) {
       header.append(title, account, closeButton);
-      root.append(header, controls, crumbs, status, shareBox, body);
+      root.append(header, controls, crumbs, status, shareBox, workarea);
     } else {
       const surface = el('div', undefined, 'sf-surface');
       const drawer = iconButton('Browse file views', 'menu', () => setSidebarOpen(s, !s.drawerOpen), 'sf-drawer-button');
@@ -266,7 +294,7 @@
       composeSidebar(s);
       title.classList.add('sf-screen-reader');
       header.append(drawer, crumbs, controls, closeButton);
-      surface.append(header, status, shareBox, body);
+      surface.append(header, status, shareBox, workarea);
       root.append(title, s.sidebar, surface);
       breadcrumbs(s);
       styleFromHost(s);
@@ -440,8 +468,9 @@
     if (!s.tree.hidden) loadTree(s, s.tree, '/');
   }
 
-  /** Load the connection and show either browsing or authorization controls. */
+  /** Dismiss the preview and reload the connection and available controls. */
   async function refresh(s) {
+    closePreview(s);
     const version = ++s.seq;
     s.listRequest?.abort();
     tell(s, 'Checking connection…');
@@ -539,9 +568,10 @@
     }
   }
 
-  /** Replace the current listing and cancel navigation that can no longer be shown. */
+  /** Replace the current listing and cancel requests for the previous view. */
   async function browse(s, path = s.path, view = s.view, tag = s.tag) {
     if (!valid(s) || !s.connected) return;
+    closePreview(s);
     const version = ++s.seq;
     s.listRequest?.abort();
     const request = new AbortController();
@@ -600,6 +630,155 @@
     a.download = item.name; a.rel = 'noreferrer';
     return a;
   }
+
+  /**
+   * Create the attachment action for either a file row or its preview.
+   *
+   * @param {Object} s Active Files picker state.
+   * @param {Object} item File listing entry.
+   * @returns {HTMLButtonElement} Attachment control with the same size check in both views.
+   */
+  function attachmentButton(s, item) {
+    const attach = button('Attach', () => {
+      s.status.hidden = false;
+      attachFile(s, item, attach);
+    }, 'sf-primary');
+    if (item.size != null && item.size > s.limit) {
+      attach.disabled = true;
+      attach.title = 'File exceeds attachment limit';
+    }
+    return attach;
+  }
+
+  /**
+   * Render safe response types without interpreting file contents as markup.
+   *
+   * @param {Response} response Verified preview response.
+   * @param {string} name Filename used to identify the image to screen readers.
+   * @returns {Promise<HTMLElement>} Literal text or a still image on a canvas.
+   */
+  async function previewContent(response, name) {
+    const type = response.headers.get('Content-Type')?.split(';', 1)[0].trim().toLowerCase();
+    if (type === 'text/plain') {
+      const content = await response.text();
+      return content.length ? el('pre', content, 'sf-preview-text') : el('p', 'This file is empty.');
+    }
+    if (!PREVIEW_IMAGE_TYPES.has(type) || typeof createImageBitmap !== 'function') {
+      throw new Error(PREVIEW_UNAVAILABLE);
+    }
+    let bitmap;
+    try {
+      bitmap = await createImageBitmap(await response.blob());
+      const canvas = el('canvas', undefined, 'sf-preview-image');
+      const scale = Math.min(1, MAX_PREVIEW_CANVAS_SIDE / Math.max(bitmap.width, bitmap.height));
+      canvas.width = Math.max(1, Math.round(bitmap.width * scale));
+      canvas.height = Math.max(1, Math.round(bitmap.height * scale));
+      canvas.getContext('2d').drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+      canvas.setAttribute('role', 'img');
+      canvas.setAttribute('aria-label', `Preview of ${name}`);
+      return canvas;
+    } catch (_) {
+      throw new Error(PREVIEW_UNAVAILABLE);
+    } finally {
+      bitmap?.close();
+    }
+  }
+
+  /**
+   * Open a file beside its listing when there is room, or in a focused view.
+   *
+   * @param {Object} s Active Files workspace or picker state.
+   * @param {Object} item File listing entry.
+   * @param {HTMLButtonElement} fileButton Filename control to highlight and refocus.
+   */
+  async function showPreview(s, item, fileButton) {
+    if (!valid(s)) return;
+    const previous = s.preview;
+    const scroll = {
+      left: previous?.scroll.left ?? s.body.scrollLeft,
+      top: s.body.getClientRects().length ? s.body.scrollTop : previous?.scroll.top ?? 0
+    };
+    closePreview(s);
+    const region = el('section', undefined, 'sf-preview');
+    region.setAttribute('aria-label', 'File preview');
+    const header = el('header', undefined, 'sf-preview-header');
+    const dismiss = iconButton('Back to files', 'arrow_back', () => closePreview(s, true), 'sf-preview-back');
+    dismiss.append(el('span', 'Back to files', 'sf-preview-back-text'));
+    const heading = el('div', undefined, 'sf-preview-heading');
+    heading.append(el('h2', item.name));
+    const details = [size(item.size), humanDate(item.modified)].filter(Boolean);
+    if (details.length) heading.append(el('p', details.join(' · '), 'sf-preview-details'));
+    const actions = el('div', undefined, 'sf-preview-actions');
+    actions.append(downloadLink(item));
+    if (s.input) actions.append(attachmentButton(s, item));
+    else actions.append(button('Share link', () => {
+      closePreview(s, true);
+      shareForm(s, item);
+    }));
+    header.append(dismiss, heading, actions);
+    const status = el('p', 'Loading preview…', 'sf-preview-status');
+    status.setAttribute('role', 'status');
+    const content = el('div', undefined, 'sf-preview-content');
+    content.setAttribute('aria-busy', 'true');
+    content.append(status);
+    const request = new AbortController();
+    const row = fileButton.closest('tr');
+    const preview = {region, request, fileButton, row, scroll};
+    s.preview = preview;
+    fileButton.setAttribute('aria-current', 'true');
+    row.classList.add('sf-preview-selected');
+    s.status.hidden = true;
+    s.shareBox.hidden = true;
+    s.shareBox.replaceChildren();
+    region.append(header, content);
+    s.workarea.classList.add('sf-show-preview');
+    s.workarea.append(region);
+    if (s.body.getClientRects().length) {
+      s.body.scrollTo({top: scroll.top});
+      fileButton.scrollIntoView({block: 'nearest', inline: 'nearest'});
+    }
+    if (previous && fileButton.getClientRects().length) fileButton.focus({preventScroll: true});
+    else dismiss.focus();
+
+    try {
+      const endpoint = '/preview?' + new URLSearchParams({path: item.path});
+      const response = await apiRequest(endpoint, 'GET', undefined, request.signal);
+      const display = await previewContent(response, item.name);
+      if (!valid(s) || s.preview !== preview) return;
+      content.replaceChildren(display);
+      if (display instanceof HTMLCanvasElement) content.classList.add('sf-preview-stage');
+      content.tabIndex = 0;
+    } catch (error) {
+      if (!valid(s) || s.preview !== preview) return;
+      status.textContent = !(error instanceof TypeError) && error?.message ? error.message : PREVIEW_UNAVAILABLE;
+      status.classList.add('sf-error');
+    } finally {
+      content.removeAttribute('aria-busy');
+    }
+  }
+
+  /**
+   * Dismiss the preview and cancel any request that can no longer be shown.
+   *
+   * @param {Object} s Active Files workspace or picker state.
+   * @param {boolean} restoreFocus Whether to return focus to the filename.
+   */
+  function closePreview(s, restoreFocus = false) {
+    if (!s.preview) return;
+    const {region, request, fileButton, row, scroll} = s.preview;
+    s.preview = null;
+    request.abort();
+    region.remove();
+    s.workarea.classList.remove('sf-show-preview');
+    fileButton.removeAttribute('aria-current');
+    row.classList.remove('sf-preview-selected');
+    s.status.hidden = false;
+    if (restoreFocus && fileButton.isConnected) {
+      s.body.scrollTo(scroll);
+      fileButton.focus({preventScroll: true});
+    }
+  }
+
   /** Render the file listing with actions appropriate to its entry point. */
   function render(s, items) {
     if (!items.length) {
@@ -617,20 +796,19 @@
       const dir = item.type === 'directory';
       const icon = el('span', dir ? 'folder' : 'insert_drive_file', 'material-icons sf-icon');
       icon.setAttribute('aria-hidden', 'true');
-      name.append(icon);
-      if (dir) {
-        const view = ['personal', 'folder-tree'].includes(s.view) ? s.view : 'all';
-        name.append(button(item.name, () => browse(s, item.path, view, null), 'sf-name'));
-      }
-      else name.append(el('span', item.name, 'sf-filename'));
+      const view = ['personal', 'folder-tree'].includes(s.view) ? s.view : 'all';
+      const fileButton = button(item.name, () => {
+        if (dir) browse(s, item.path, view, null);
+        else showPreview(s, item, fileButton);
+      }, 'sf-name');
+      fileButton.prepend(icon);
+      name.append(fileButton);
       const actions = el('td', undefined, 'sf-actions');
-      if (!dir) actions.append(downloadLink(item));
-      if (!s.input) actions.append(button('Share link', () => shareForm(s, item)));
-      if (s.input && !dir) {
-        const attach = button('Attach', () => attachFile(s, item, attach), 'sf-primary');
-        if (item.size != null && item.size > s.limit) { attach.disabled = true; attach.title = 'File exceeds attachment limit'; }
-        actions.append(attach);
+      if (!dir) {
+        actions.append(downloadLink(item));
+        if (s.input) actions.append(attachmentButton(s, item));
       }
+      if (!s.input) actions.append(button('Share link', () => shareForm(s, item)));
       row.append(name, el('td', size(item.size)), el('td', humanDate(item.modified)), actions);
       rows.append(row);
     }
@@ -671,10 +849,41 @@
     }, 'sf-primary');
     box.append(daysLabel, pwLabel, submit, button('Cancel', () => { pw.value=''; box.hidden=true; box.replaceChildren(); }));
   }
+  /** Hand one file to the native uploader for this draft. */
+  function handOffAttachment(editor, input, file) {
+    const transfer = new DataTransfer();
+    transfer.items.add(file);
+    if (editor.matches('[nv-file-drop][uploader]') && typeof DragEvent === 'function') {
+      // The drop handler queues files without replacing the native file input.
+      editor.dispatchEvent(new DragEvent('drop', {dataTransfer: transfer, cancelable: true}));
+      return;
+    }
+
+    // The fallback sends one file. Suppress angular-file-upload's input replacement
+    // for this event and then restore the native control's multiple-selection setting.
+    const multiple = input.getAttribute('multiple');
+    input.removeAttribute('multiple');
+    try {
+      input.files = transfer.files;
+      if (input.files.length !== 1 || input.files[0].name !== file.name) {
+        throw new Error('Browser rejected the attachment.');
+      }
+      input.dispatchEvent(new Event('change', {bubbles:true}));
+    } finally {
+      input.value = '';
+      if (multiple !== null) input.setAttribute('multiple', multiple);
+    }
+  }
+
+  /** Fetch a file and deliver it only while the original draft is open. */
   async function attachFile(s, item, trigger) {
     if (!valid(s) || s.busy) return;
     const input = s.input;
-    if (!input?.isConnected || !input.matches(INPUT)) { tell(s, 'The original draft is no longer available.', true); return; }
+    const editor = s.root.parentElement;
+    if (!input?.isConnected || !input.matches(INPUT) || input.closest('#mailEditor') !== editor) {
+      tell(s, 'The original draft is no longer available.', true);
+      return;
+    }
     if (typeof DataTransfer !== 'function' || typeof File !== 'function') { tell(s, 'Browser cannot inject attachments. Download the file and attach it normally.', true); return; }
     s.busy = true; trigger.disabled = true;
     tell(s, `Downloading ${item.name} for this draft…`);
@@ -684,17 +893,11 @@
       if (!res.ok) throw new Error(`Attachment fetch failed (${res.status}). Download manually or share a link instead.`);
       const blob = await res.blob();
       if (blob.size > s.limit) throw new Error('Attachment size exceeds limit.');
-      if (!valid(s) || !input.isConnected || !input.matches(INPUT)) return;
-      const dt = new DataTransfer();
-      dt.items.add(new File([blob], item.name, {type:'application/octet-stream'}));
-      input.files = dt.files;
-      if (input.files.length !== 1 || input.files[0].name !== item.name) throw new Error('Browser rejected the attachment.');
-      // Uses SOGo's existing angular-file-upload nv-file-select listener.
-      input.dispatchEvent(new Event('change', {bubbles:true}));
+      if (!valid(s) || !input.isConnected || !input.matches(INPUT) || input.closest('#mailEditor') !== editor) return;
+      handOffAttachment(editor, input, new File([blob], item.name, {type:'application/octet-stream'}));
       close();
       // Do not infer success from dispatchEvent. SOGo owns upload, progress and errors.
-      const editor = input.closest('#mailEditor');
-      if (editor) {
+      if (editor.isConnected) {
         const note = el('p', 'File handed to SOGo. Verify it appears in the attachment list and finishes uploading before sending.', 'sf-attachment-note');
         note.setAttribute('role', 'status');
         editor.querySelector('.sf-attachment-note')?.remove();
@@ -721,7 +924,11 @@
     for (const input of document.querySelectorAll(INPUT)) {
       const parent = input.parentElement;
       if (parent.querySelector('.sf-attach')) continue;
-      const b = button('Attach from Files', () => open(b, input), 'sf-attach');
+      const b = button('Attach from Files', () => {
+        // SOGo can render a fresh input while leaving this toolbar in place.
+        const currentInput = parent.querySelector(INPUT);
+        if (currentInput) open(b, currentInput);
+      }, 'sf-attach');
       b.setAttribute('aria-expanded', 'false');
       parent.append(b);
     }
@@ -738,7 +945,8 @@
     if (!active || e.key !== 'Escape') return;
     e.preventDefault();
     e.stopPropagation();
-    if (!active.input && NARROW.matches && active.drawerOpen) {
+    if (active.preview) closePreview(active, true);
+    else if (!active.input && NARROW.matches && active.drawerOpen) {
       setSidebarOpen(active, false);
       active.drawer.focus();
     } else close();

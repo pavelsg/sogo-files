@@ -50,6 +50,18 @@ MAX_METADATA = 8 * 1024 * 1024
 FILE_CHUNK_BYTES = 64 * 1024
 ATTACHMENT_BUFFER_BUDGET = 320 * 1024 * 1024
 ATTACHMENT_MAX_CONCURRENT = 8
+PREVIEW_TEXT_LIMIT = 256 * 1024
+PREVIEW_IMAGE_LIMIT = 4 * 1024 * 1024
+PREVIEW_TEXT_NAMES = {'readme', 'license'}
+PREVIEW_TEXT_SUFFIXES = {'txt', 'md', 'csv', 'tsv', 'log', 'json', 'xml', 'yaml', 'yml', 'ini', 'conf', 'toml'}
+PREVIEW_IMAGE_PREFIXES = {
+    'image/png': (b'\x89PNG\r\n\x1a\n',),
+    'image/jpeg': (b'\xff\xd8\xff',),
+    'image/gif': (b'GIF87a', b'GIF89a'),
+}
+PREVIEW_IMAGE_TYPES = {*PREVIEW_IMAGE_PREFIXES, 'image/webp'}
+PREVIEW_ENDPOINT = '/index.php/core/preview.png'
+PREVIEW_UNAVAILABLE = 'A preview is unavailable for this file'
 SHARES_ENDPOINT = '/ocs/v2.php/apps/files_sharing/api/v1/shares'
 REMOTE_SHARES_ENDPOINT = '/ocs/v2.php/apps/files_sharing/api/v1/remote_shares'
 DAV_ENDPOINT = '/remote.php/dav/'
@@ -64,6 +76,42 @@ API_HEADERS = {
 
 def fail(code, message):
     raise HTTPException(code, message)
+
+
+def read_bounded_file(
+    response: httpx.Response, limit: int, *, size_error: str, encoding_error: str,
+) -> bytearray:
+    """Buffer a file up to the route limit without allowing decompression.
+
+    Args:
+        response: An open response from the trusted Nextcloud server.
+        limit: Maximum body size in bytes.
+        size_error: User-facing detail when the body exceeds the limit.
+        encoding_error: User-facing detail when the body uses a content encoding.
+
+    Returns:
+        The buffered file bytes.
+    """
+    # Decoders can expand data before the byte limit has a chance to check it.
+    if response.headers.get('content-encoding', '').strip().lower() not in ('', 'identity'):
+        fail(502, encoding_error)
+    length = response.headers.get('content-length', '')
+    # Keep even malformed upstream lengths within Python's bounded int parser.
+    if length.isascii() and length.isdecimal() and (len(length) > 20 or int(length) > limit):
+        fail(413, size_error)
+    data = bytearray()
+    for chunk in response.iter_bytes(chunk_size=FILE_CHUNK_BYTES):
+        if len(data) + len(chunk) > limit:
+            fail(413, size_error)
+        data.extend(chunk)
+    return data
+
+
+def is_raster_preview(media_type: str, data: bytearray) -> bool:
+    """Check that Nextcloud returned a supported raster MIME type and signature."""
+    if media_type == 'image/webp':
+        return data.startswith(b'RIFF') and data[8:12] == b'WEBP'
+    return data.startswith(PREVIEW_IMAGE_PREFIXES.get(media_type, ()))
 
 
 class FileView(StrEnum):
@@ -416,21 +464,21 @@ class Share(BaseModel):
     password: SecretStr | None = None
 
 
-class AttachmentCapacityMiddleware:
-    """Reserve attachment buffer capacity until the response is sent or cancelled."""
+class FileBufferCapacityMiddleware:
+    """Reserve a file buffer slot until the response is sent or cancelled."""
 
     def __init__(self, app: ASGIApp, *, max_concurrent: int) -> None:
         """Set the number of transfers that can hold buffers in this worker.
 
         Args:
             app: Downstream Files API application.
-            max_concurrent: Maximum number of in-flight attachment responses.
+            max_concurrent: Maximum number of in-flight attachments and previews.
         """
         self.app = app
         self.slots = threading.BoundedSemaphore(max_concurrent)
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
-        """Apply backpressure to attachment requests without queueing them.
+        """Apply backpressure to file buffers without queueing requests.
 
         Args:
             scope: ASGI connection scope.
@@ -441,12 +489,16 @@ class AttachmentCapacityMiddleware:
             await self.app(scope, receive, send)
             return
         root_path = scope.get('root_path', '').rstrip('/')
-        if scope['path'] not in ('/attachment', root_path + '/attachment'):
+        path = scope['path']
+        if root_path and path.startswith(root_path + '/'):
+            path = path.removeprefix(root_path)
+        if path not in ('/attachment', '/preview'):
             await self.app(scope, receive, send)
             return
         if not self.slots.acquire(blocking=False):
+            operation = 'Preview' if path == '/preview' else 'Attachment'
             response = JSONResponse(
-                {'detail': 'Attachment capacity is busy. Try again shortly.'},
+                {'detail': f'{operation} capacity is busy. Try again shortly.'},
                 status_code=503,
                 headers=API_HEADERS,
             )
@@ -507,8 +559,9 @@ def create_app(
 
     # Reserve headroom for bytearray growth and transfer overhead.
     # Register outside the HTTP middleware so the slot covers downstream sends.
-    max_concurrent = min(ATTACHMENT_MAX_CONCURRENT, ATTACHMENT_BUFFER_BUDGET // (3 * limit))
-    app.add_middleware(AttachmentCapacityMiddleware, max_concurrent=max_concurrent)
+    max_buffer = max(limit, PREVIEW_IMAGE_LIMIT)
+    max_concurrent = min(ATTACHMENT_MAX_CONCURRENT, ATTACHMENT_BUFFER_BUDGET // (3 * max_buffer))
+    app.add_middleware(FileBufferCapacityMiddleware, max_concurrent=max_concurrent)
 
     def session(request: Request) -> tuple[str, bytes]:
         """Validate browser request policy and resolve the native SOGo session."""
@@ -808,18 +861,10 @@ def create_app(
         """Buffer a complete attachment after enforcing the configured size limit."""
         c, r, headers = open_file(path, user)
         try:
-            # The client requested identity encoding. Decoders can expand data
-            # before the byte limit below has a chance to check it.
-            if r.headers.get('content-encoding', '').strip().lower() not in ('', 'identity'):
-                fail(502, 'Nextcloud returned an unsupported attachment encoding')
-            length = r.headers.get('content-length', '')
-            if length.isdecimal() and int(length) > limit:
-                fail(413, 'File exceeds the attachment limit; share a link instead')
-            data = bytearray()
-            for chunk in r.iter_bytes(chunk_size=FILE_CHUNK_BYTES):
-                if len(data) + len(chunk) > limit:
-                    fail(413, 'File exceeds the attachment limit; share a link instead')
-                data.extend(chunk)
+            data = read_bounded_file(
+                r, limit, size_error='File exceeds the attachment limit; share a link instead',
+                encoding_error='Nextcloud returned an unsupported attachment encoding',
+            )
         except httpx.HTTPError:
             fail(502, 'Could not download the attachment')
         finally:
@@ -833,6 +878,50 @@ def create_app(
 
         headers['Content-Length'] = str(len(data))
         return StreamingResponse(chunks(), media_type='application/octet-stream', headers=headers)
+
+    @app.get('/preview')
+    def preview(path: str, user: str = Depends(identity)) -> Response:
+        """Preview a linked file as plain text or a Nextcloud-generated raster image."""
+        path = canonical(path)
+        if path == '/':
+            fail(400, 'Select a file to preview')
+        cred = account(user)
+        name = path.rsplit('/', 1)[-1].casefold()
+        _, separator, suffix = name.rpartition('.')
+        text_preview = name in PREVIEW_TEXT_NAMES or bool(separator and suffix in PREVIEW_TEXT_SUFFIXES)
+        url = dav_url(cred, path) if text_preview else nc + PREVIEW_ENDPOINT
+        params = None if text_preview else {
+            'file': path, 'x': '1600', 'y': '1600', 'a': '1',
+            'mode': 'fill', 'forceIcon': '0', 'mimeFallback': '0',
+        }
+        try:
+            with client(cred) as c, c.stream('GET', url, params=params) as response:
+                # The renderer reports unsupported types and unconfigured preview providers this way.
+                if not text_preview and response.status_code in (400, 404):
+                    fail(415, PREVIEW_UNAVAILABLE)
+                check(response, (200,))
+                media_type = response.headers.get('content-type', '').partition(';')[0].strip().lower()
+                if not text_preview and media_type not in PREVIEW_IMAGE_TYPES:
+                    fail(415, PREVIEW_UNAVAILABLE)
+                data = read_bounded_file(
+                    response, PREVIEW_TEXT_LIMIT if text_preview else PREVIEW_IMAGE_LIMIT,
+                    size_error='This file is too large to preview',
+                    encoding_error='Nextcloud returned an unsupported preview encoding',
+                )
+        except httpx.HTTPError:
+            fail(502, 'Could not load a preview from Nextcloud')
+
+        if text_preview:
+            try:
+                text = data.decode('utf-8-sig')
+            except UnicodeDecodeError:
+                fail(415, PREVIEW_UNAVAILABLE)
+            if '\x00' in text:
+                fail(415, PREVIEW_UNAVAILABLE)
+            return Response(text, media_type='text/plain')
+        if not is_raster_preview(media_type, data):
+            fail(415, PREVIEW_UNAVAILABLE)
+        return Response(bytes(data), media_type=media_type)
 
     @app.post('/share')
     def share(item: Share, user: str = Depends(identity)):

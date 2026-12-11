@@ -9,6 +9,13 @@ linked user when the Nextcloud Team folders app is enabled. Tags lists visible
 system tags. Shares lists existing incoming, outgoing, and public-link shares
 as file entries.
 
+Select a filename in the Files tab or attachment picker to inspect it before
+downloading or attaching it. Common UTF-8 text files are shown as plain text up
+to 256 KiB. Images, PDFs, and other documents use Nextcloud’s generated image
+preview when the server has a preview provider for that format. Generated
+previews are limited to 4 MiB. Downloading and attaching still use the
+original file.
+
 ## Authentication and account linking
 
 The browser calls `/SOGo/files-api/` on the SOGo origin. The native `0xHIGHFLYxSOGo` cookie is scoped to `/SOGo/`. On each Files API request the bridge sends only this cookie to `/SOGo/so/` on the listener configured by `SOGO_INTERNAL_ORIGIN`. It sets the WebObjects origin headers from `PUBLIC_ORIGIN`, the browser-facing HTTPS origin. It accepts a 302 only when the redirect resolves to a single full mailbox under `/SOGo/so/` on that public origin. The bridge never follows that redirect. The anonymous sign-in page does not authorize the API.
@@ -178,6 +185,29 @@ isolated server and verify that the bridge can decrypt an authorized test
 binding with the recovered key. Reconcile departed and reassigned mailbox
 owners before exposing restored data to users. Revoking a grant in Nextcloud
 also invalidates any copy of that grant held in a backup.
+
+## Local browser preview
+
+Start the disposable SOGo instance from the checkout with Docker Compose.
+
+```sh
+docker compose -f dev/compose.yml up --build -d --wait
+```
+
+Open [local SOGo](http://127.0.0.1:8784/) and sign in as
+`alex@one.test` with password `testPasswordForDocker`. Open the Nextcloud
+icon in the toolbar to browse the sample files. To try the picker, open
+**Mail**, create a draft, and choose **Attach from Files**.
+
+The fixture runs the packaged SOGo UI, the Files API from this checkout,
+and an isolated mail server. The linked Nextcloud account uses sample files,
+including text, PNG, and PDF. Attachment uploads stay in the local draft.
+Outbound mail is disabled.
+
+Reload the page after editing `frontend/`. The bridge automatically reloads
+after Python changes in `backend/` and `dev/`. Restarting the instance resets
+its demo account and mail data. To stop it and remove the fixture, run
+`docker compose -f dev/compose.yml down`.
 
 ## Local verification
 

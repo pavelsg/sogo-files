@@ -1,4 +1,5 @@
 """Run Chromium integration tests with an offline SOGo host fixture."""
+from base64 import b64decode
 from pathlib import Path
 import json
 import os
@@ -30,14 +31,35 @@ md-sidenav.md-sidenav-left md-list-item.sg-selected { background-color: rgb(249,
 <div class="md-caption">alice@sogo.test</div>
 <a href="/Preferences" class="md-icon-button" aria-label="Preferences"><md-icon>settings</md-icon></a></md-toolbar>
 <md-content><md-list-item class="sg-selected">Inbox</md-list-item></md-content></md-sidenav>
-<main>Mail fixture</main><md-dialog id="mailEditor" style="display:none;width:900px;height:650px;position:relative;">
-<div class="sg-mail-editor-attachments"><input type="file" id="fileInput" nv-file-select="nv-file-select" uploader="editor.uploader"></div>
+<main>Mail fixture</main><md-dialog id="mailEditor" nv-file-drop="nv-file-drop" uploader="editor.uploader"
+  style="display:none;width:900px;height:650px;position:relative;">
+<div class="sg-mail-editor-attachments"><input type="file" id="fileInput" multiple
+  nv-file-select="nv-file-select" uploader="editor.uploader"></div>
 <div id="attached"></div></md-dialog>
 <script src="/fixture.js"></script><script src="/static/files.js"></script></body></html>'''
-FIXTURE = '''document.querySelector('#fileInput').addEventListener('change', e => {
-  document.querySelector('#attached').textContent = e.target.files[0].name + ':' + e.target.files[0].size;
+FIXTURE = '''const draft = document.querySelector('#mailEditor');
+function recordAttachment(file, method) {
+  const entry = document.createElement('div');
+  entry.textContent = file.name + ':' + file.size;
+  entry.dataset.method = method;
+  draft.querySelector('#attached').append(entry);
+}
+draft.addEventListener('drop', e => {
+  e.preventDefault();
+  for (const file of e.dataTransfer.files) recordAttachment(file, 'drop');
+});
+draft.querySelector('#fileInput').addEventListener('change', e => {
+  for (const file of e.target.files) recordAttachment(file, 'change');
+  // SOGo's angular-file-upload replaces a multiple input after change.
+  if (e.target.multiple) {
+    e.target.value = '';
+    e.target.replaceWith(e.target.cloneNode());
+  }
 });'''
 CSP = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self'"
+PREVIEW_PNG = b64decode(
+    'iVBORw0KGgoAAAANSUhEUgAAAAIAAAABCAYAAAD0In+KAAAADklEQVR4nGP4z8DwHwQBEPgD/U6VwW8AAAAASUVORK5CYII='
+)
 
 
 def fulfill_host(route: 'playwright.Route', path: str) -> bool:
@@ -110,7 +132,7 @@ def test_browser_workflow(share_failure: str):
         page.get_by_text('Open Nextcloud authorization').wait_for()
         # Mock poll completion (no actual remote authorization in this harness).
         page.get_by_role('button',name='Documents').click(timeout=10000)
-        page.get_by_text('hello & world.txt', exact=True).wait_for()
+        page.get_by_role('button', name='hello & world.txt', exact=True).wait_for()
         assert state['path'] == '/Documents'
         with page.expect_download() as downloaded:
             page.get_by_role('link',name='Download').click()
@@ -174,7 +196,12 @@ def sidebar_page():
     errors = []
     listings = {
         (None, '/'): [listing_item('/Documents', directory=True), listing_item('/root.txt')],
-        (None, '/Documents'): [listing_item('/Documents/Archive', directory=True), listing_item('/Documents/notes.txt')],
+        (None, '/Documents'): [
+            listing_item('/Documents/Archive', directory=True),
+            listing_item('/Documents/notes.txt'),
+            listing_item('/Documents/proof & layout.png'),
+            listing_item('/Documents/brief.pdf'),
+        ],
         (None, '/Documents/Archive'): [listing_item('/Documents/Archive/old.txt')],
         (None, '/Team Space'): [listing_item('/Team Space/team-notes.txt')],
         ('personal', '/'): [listing_item('/Documents', directory=True)],
@@ -222,6 +249,262 @@ def sidebar_page():
             assert not errors, errors
         finally:
             browser.close()
+
+
+@pytest.mark.parametrize('native_drop', [True, False], ids=['native-drop', 'file-input-fallback'])
+def test_attach_from_files_can_be_repeated_in_one_draft(sidebar_page, native_drop):
+    """Keep the original draft and its upload controls usable across selections."""
+    page, _ = sidebar_page
+    page.route(BASE + '/SOGo/files-api/attachment?*',
+               lambda route: route.fulfill(body=b'example', content_type='application/octet-stream'))
+    page.goto(BASE + '/Mail')
+    draft = page.locator('#mailEditor')
+    draft.evaluate("""(draft, nativeDrop) => {
+      draft.style.display = 'block';
+      if (!nativeDrop) draft.removeAttribute('nv-file-drop');
+    }""", native_drop)
+    attach_button = draft.get_by_role('button', name='Attach from Files')
+    picker = draft.get_by_role('dialog', name='Attach from Nextcloud')
+    entries = draft.locator('#attached > div')
+    expected = []
+
+    for folder, name in [(None, 'root.txt'), ('Documents', 'notes.txt'), (None, 'root.txt')]:
+        attach_button.click()
+        playwright.expect(picker).to_be_visible()
+        if folder:
+            picker.get_by_role('button', name=folder, exact=True).click()
+        picker.get_by_role('row').filter(has_text=name).get_by_role('button', name='Attach', exact=True).click()
+        expected.append(f'{name}:7')
+        playwright.expect(entries).to_have_text(expected)
+        playwright.expect(picker).to_have_count(0)
+        playwright.expect(draft.locator('input#fileInput')).to_have_js_property('multiple', True)
+        playwright.expect(draft.locator('input#fileInput')).to_have_value('')
+        assert attach_button.count() == 1
+        if native_drop and len(expected) == 1:
+            draft.locator('input#fileInput').evaluate('(input) => input.replaceWith(input.cloneNode())')
+
+    assert entries.evaluate_all('(entries) => entries.map(entry => entry.dataset.method)') == [
+        'drop' if native_drop else 'change'
+    ] * 3
+
+
+def test_file_preview_shows_literal_text_and_restores_the_selected_folder(sidebar_page):
+    """Preview text in the Files workspace without interpreting its markup."""
+    page, queries = sidebar_page
+    content = '<b>Plain text & symbols</b>\nSecond line'
+    preview_requests = []
+
+    def serve_preview(route: 'playwright.Route') -> None:
+        """Record the preview path and return a text file containing markup."""
+        preview_requests.append(parse_qs(urlsplit(route.request.url).query)['path'][0])
+        route.fulfill(body=content, content_type='text/plain; charset=utf-8')
+
+    page.route(BASE + '/SOGo/files-api/preview?*', serve_preview)
+    page.goto(BASE + '/Mail')
+    page.get_by_role('button', name='Files', exact=True).click()
+    workspace = page.get_by_role('region', name='Nextcloud files')
+    workspace.get_by_role('button', name='Documents', exact=True).click()
+    table = workspace.get_by_role('table')
+    playwright.expect(table.get_by_role('button', name='Archive', exact=True)).to_be_visible()
+    playwright.expect(table.get_by_role('button', name='Preview', exact=True)).to_have_count(0)
+    filename = table.get_by_role('button', name='notes.txt', exact=True)
+    filename.focus()
+    filename.press('Enter')
+
+    preview = workspace.get_by_role('region', name='File preview')
+    playwright.expect(preview.get_by_role('heading', name='notes.txt')).to_be_visible()
+    text = preview.locator('pre')
+    playwright.expect(text).to_be_visible()
+    assert text.text_content() == content
+    playwright.expect(text.locator('b')).to_have_count(0)
+    playwright.expect(preview.get_by_role('button', name='Attach', exact=True)).to_have_count(0)
+    assert preview_requests == ['/Documents/notes.txt']
+    assert parse_qs(urlsplit(preview.get_by_role('link', name='Download').get_attribute('href')).query)['path'] == [
+        '/Documents/notes.txt'
+    ]
+
+    page.keyboard.press('Escape')
+    playwright.expect(preview).to_be_hidden()
+    playwright.expect(workspace).to_be_visible()
+    playwright.expect(filename).to_be_focused()
+    assert queries == [(None, '/', None), (None, '/Documents', None)]
+
+
+@pytest.mark.parametrize('dismiss', ['back', 'escape'])
+def test_narrow_preview_restores_the_file_list_and_focus(sidebar_page, dismiss: str):
+    """Keep the current folder ready to resume after previewing on a narrow screen."""
+    page, queries = sidebar_page
+    page.set_viewport_size({'width': 620, 'height': 800})
+    page.route(BASE + '/SOGo/files-api/preview?*',
+               lambda route: route.fulfill(body='File contents', content_type='text/plain; charset=utf-8'))
+    page.goto(BASE + '/Mail')
+    page.get_by_role('button', name='Files', exact=True).click()
+    workspace = page.get_by_role('region', name='Nextcloud files')
+    workspace.get_by_role('button', name='Documents', exact=True).click()
+    table = workspace.get_by_role('table')
+    filename = table.get_by_role('button', name='notes.txt', exact=True)
+    filename.click()
+
+    preview = workspace.get_by_role('region', name='File preview')
+    playwright.expect(preview.get_by_role('heading', name='notes.txt', exact=True)).to_be_visible()
+    playwright.expect(preview.locator('pre')).to_have_text('File contents')
+    playwright.expect(table).to_be_hidden()
+    playwright.expect(preview.get_by_role('link', name='Download')).to_be_visible()
+
+    if dismiss == 'back':
+        preview.get_by_role('button', name='Back to files').click()
+    else:
+        page.keyboard.press('Escape')
+
+    playwright.expect(preview).to_be_hidden()
+    playwright.expect(table).to_be_visible()
+    playwright.expect(filename).to_be_focused()
+    playwright.expect(table.get_by_role('button', name='Archive', exact=True)).to_be_visible()
+    assert queries == [(None, '/', None), (None, '/Documents', None)]
+
+
+def test_png_preview_in_the_composer_can_attach_the_original_file(sidebar_page):
+    """Keep the original PNG attachable when the composer preview changes layout."""
+    page, _ = sidebar_page
+    path = '/Documents/proof & layout.png'
+    attachment_requests = []
+
+    def serve_file(route: 'playwright.Route') -> None:
+        """Serve the image bytes and track how the original file is attached."""
+        request = urlsplit(route.request.url)
+        assert parse_qs(request.query)['path'] == [path]
+        if request.path.endswith('/attachment'):
+            attachment_requests.append(path)
+        route.fulfill(body=PREVIEW_PNG, content_type='image/png')
+
+    page.route(BASE + '/SOGo/files-api/preview?*', serve_file)
+    page.route(BASE + '/SOGo/files-api/attachment?*', serve_file)
+    page.goto(BASE + '/Mail')
+    draft = page.locator('#mailEditor')
+    draft.evaluate("(draft) => draft.style.display = 'block'")
+    draft.get_by_role('button', name='Attach from Files').click()
+    picker = draft.get_by_role('dialog', name='Attach from Nextcloud')
+    picker.get_by_role('button', name='Documents', exact=True).click()
+    table = picker.get_by_role('table')
+    filename = table.get_by_role('button', name='proof & layout.png', exact=True)
+    playwright.expect(filename).to_be_visible()
+    playwright.expect(table.get_by_role('button', name='Preview', exact=True)).to_have_count(0)
+    filename.click()
+
+    preview = picker.get_by_role('region', name='File preview')
+    image = preview.get_by_role('img', name='Preview of proof & layout.png')
+    playwright.expect(image).to_be_visible()
+    assert image.evaluate("""canvas => ({
+      width: canvas.width,
+      height: canvas.height,
+      pixels: Array.from(canvas.getContext('2d').getImageData(0, 0, canvas.width, canvas.height).data)
+    })""") == {'width': 2, 'height': 1, 'pixels': [255, 0, 0, 255, 0, 255, 0, 255]}
+    assert not attachment_requests
+
+    refresh = picker.get_by_role('button', name='Refresh')
+    playwright.expect(table).to_be_visible()
+    playwright.expect(refresh).to_be_visible()
+    draft.evaluate("(draft) => draft.style.width = '540px'")
+    playwright.expect(table).to_be_hidden()
+    playwright.expect(refresh).to_be_hidden()
+    back = preview.get_by_role('button', name='Back to files')
+    playwright.expect(back.get_by_text('Back to files')).to_be_visible()
+    back.click()
+    playwright.expect(filename).to_be_focused()
+    playwright.expect(refresh).to_be_visible()
+    filename.click()
+    playwright.expect(image).to_be_visible()
+
+    preview.get_by_role('button', name='Attach', exact=True).click()
+    playwright.expect(draft.locator('#attached > div')).to_have_text(f'proof & layout.png:{len(PREVIEW_PNG)}')
+    playwright.expect(picker).to_have_count(0)
+    assert attachment_requests == [path]
+
+
+def test_unavailable_preview_keeps_the_download_and_file_list(sidebar_page):
+    """Show the server's fallback and let the user return to the same file row."""
+    page, _ = sidebar_page
+    message = 'Preview is unavailable for this file.'
+    page.route(BASE + '/SOGo/files-api/preview?*',
+               lambda route: route.fulfill(status=415, json={'detail': message}))
+    page.goto(BASE + '/')
+    page.get_by_role('button', name='Files', exact=True).click()
+    workspace = page.get_by_role('region', name='Nextcloud files')
+    workspace.get_by_role('button', name='Documents', exact=True).click()
+    filename = workspace.get_by_role('button', name='brief.pdf', exact=True)
+    filename.click()
+
+    preview = workspace.get_by_role('region', name='File preview')
+    playwright.expect(preview.get_by_role('status')).to_have_text(message)
+    download = preview.get_by_role('link', name='Download')
+    playwright.expect(download).to_be_visible()
+    assert parse_qs(urlsplit(download.get_attribute('href')).query)['path'] == ['/Documents/brief.pdf']
+
+    preview.get_by_role('button', name='Back to files').click()
+    playwright.expect(preview).to_be_hidden()
+    playwright.expect(filename).to_be_focused()
+
+
+@pytest.mark.parametrize('close_first', [False, True], ids=['switch-in-place', 'close-first'])
+def test_discarded_preview_does_not_replace_the_next_preview(sidebar_page, close_first: bool):
+    """Keep the list usable and discard responses from previews the user has left."""
+    page, queries = sidebar_page
+    # Keep one response pending independently of cancellation to reproduce the race.
+    page.add_init_script("""(() => {
+      const request = window.fetch;
+      window.fetch = (url, options) => {
+        const target = new URL(url, location.href);
+        if (target.pathname.endsWith('/preview') && target.searchParams.get('path') === '/Documents/notes.txt') {
+          window.slowPreviewSignal = options.signal;
+          return new Promise(resolve => {
+            window.finishSlowPreview = () => resolve(new Response('Late text', {
+              headers: {'Content-Type': 'text/plain; charset=utf-8'}
+            }));
+          });
+        }
+        return request(url, options);
+      };
+    })();""")
+    page.route(BASE + '/SOGo/files-api/preview?*',
+               lambda route: route.fulfill(body='Current preview', content_type='text/plain; charset=utf-8'))
+    page.goto(BASE + '/')
+    page.get_by_role('button', name='Files', exact=True).click()
+    workspace = page.get_by_role('region', name='Nextcloud files')
+    workspace.get_by_role('button', name='Documents', exact=True).click()
+    table = workspace.get_by_role('table')
+    first = table.get_by_role('button', name='notes.txt', exact=True)
+    second = table.get_by_role('button', name='brief.pdf', exact=True)
+    first.click()
+    preview = workspace.get_by_role('region', name='File preview')
+    playwright.expect(preview.get_by_role('status')).to_have_text('Loading preview…')
+    page.wait_for_function('typeof window.finishSlowPreview === "function"')
+    playwright.expect(table).to_be_visible()
+    playwright.expect(table.get_by_role('columnheader', name='Actions')).to_be_hidden()
+    playwright.expect(first).to_have_attribute('aria-current', 'true')
+    table_box = table.bounding_box()
+    preview_box = preview.bounding_box()
+    assert table_box['x'] + table_box['width'] <= preview_box['x'] + 1
+    if close_first:
+        preview.get_by_role('button', name='Back to files').click()
+        playwright.expect(first).to_be_focused()
+
+    second.click()
+    assert page.evaluate('window.slowPreviewSignal.aborted')
+    preview.get_by_role('heading', name='brief.pdf').wait_for()
+    playwright.expect(preview.locator('pre')).to_have_text('Current preview')
+    playwright.expect(preview.get_by_role('button', name='Share link')).to_be_visible()
+    playwright.expect(first).not_to_have_attribute('aria-current', 'true')
+    playwright.expect(second).to_have_attribute('aria-current', 'true')
+    page.evaluate("""async () => {
+      window.finishSlowPreview();
+      await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    }""")
+    playwright.expect(preview.locator('pre')).to_have_text('Current preview')
+    playwright.expect(preview.get_by_text('Late text')).to_have_count(0)
+
+    preview.get_by_role('button', name='Share link').click()
+    playwright.expect(workspace.get_by_text('Create public read-only link for brief.pdf')).to_be_visible()
+    assert queries == [(None, '/', None), (None, '/Documents', None)]
 
 
 def test_files_replaces_settings_header_below_the_module_row(sidebar_page):

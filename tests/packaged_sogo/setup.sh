@@ -7,11 +7,33 @@ if [[ ! -f /.dockerenv || ! -f /etc/sogo-files-disposable-fixture ]]; then
   exit 1
 fi
 
+preview=false
+if [[ $# -ne 0 ]]; then
+  if [[ $# -ne 1 || $1 != --preview || ! -f /etc/sogo-files-local-preview ]]; then
+    echo "Use --preview only with the disposable preview image." >&2
+    exit 1
+  fi
+  preview=true
+fi
+
 install -d -o mysql -g mysql /run/mysqld
 install -d -o sogo -g sogo /run/sogo /var/log/sogo /var/spool/sogo
-mariadbd --user=mysql --bind-address=127.0.0.1 --console >/tmp/mariadb.log 2>&1 &
+mariadb_args=()
+if $preview; then
+  preview_db=/run/sogo-files-preview/mysql
+  install -d -o mysql -g mysql "$preview_db"
+  mariadb-install-db --user=mysql --datadir="$preview_db" --skip-test-db >/tmp/mariadb-install.log 2>&1 \
+    || { cat /tmp/mariadb-install.log >&2; exit 1; }
+  mariadb_args+=(--datadir="$preview_db")
+fi
+mariadbd --user=mysql --bind-address=127.0.0.1 --console "${mariadb_args[@]}" >/tmp/mariadb.log 2>&1 &
+mariadb_pid=$!
 for attempt in $(seq 1 50); do
   if mariadb --skip-ssl -NBe "SELECT 1" >/dev/null 2>&1; then break; fi
+  if ! kill -0 "$mariadb_pid" 2>/dev/null || [[ $attempt -eq 50 ]]; then
+    tail -40 /tmp/mariadb.log >&2
+    exit 1
+  fi
   sleep .2
 done
 fixture_hash=$(openssl passwd -6 -salt sogofixture testPasswordForDocker)
@@ -77,10 +99,29 @@ cat >/etc/sogo/sogo.conf <<'SOGO'
  );
 }
 SOGO
+if $preview; then
+  mariadb --skip-ssl <<'SQL'
+CREATE DATABASE sogo_files;
+CREATE USER 'sogo_files'@'127.0.0.1' IDENTIFIED BY 'local-fixture-only';
+GRANT ALL ON sogo_files.* TO 'sogo_files'@'127.0.0.1';
+SQL
+  bash /source/deploy/install-frontend.sh >/dev/null
+  sed -i '/^ SOGoLoginModule = Mail;/r /dev/stdin' /etc/sogo/sogo.conf <<'SOGO_PREVIEW'
+ SOGoUIAdditionalJSFiles = ("js/sogo-files/files.js");
+ SOGoMailComposeWindow = inline;
+ SOGoDraftsFolderName = Drafts;
+ SOGoSentFolderName = Sent;
+ SOGoTrashFolderName = Trash;
+ SOGoSMTPServer = "smtp://127.0.0.1:2525";
+SOGO_PREVIEW
+fi
 chown root:sogo /etc/sogo/sogo.conf
 chmod 640 /etc/sogo/sogo.conf
 memcached -m 16 -p 11211 -U 0 -l 127.0.0.1 -u memcache &
 runuser -u sogo -- /usr/sbin/sogod -WONoDetach YES -WOPidFile /run/sogo/sogo.pid -WOLogFile /var/log/sogo/sogo.log &
 sleep 1
+if $preview; then
+  exec bash /source/dev/start.sh
+fi
 dpkg-query -W sogo libsope1
 PYTHONPATH=/source PYTHONDONTWRITEBYTECODE=1 python3 /source/tests/packaged_sogo/probe.py || { tail -100 /var/log/sogo/sogo.log; exit 1; }

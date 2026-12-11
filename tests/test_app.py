@@ -1,5 +1,6 @@
 import asyncio
 import os
+from base64 import b64decode
 from collections.abc import Iterator
 from urllib.parse import parse_qs
 from uuid import uuid4
@@ -27,6 +28,10 @@ NC = 'https://cloud.example.test/nextcloud'
 ORIGIN = 'https://mail.example.test'
 ROOT = '/nextcloud/remote.php/dav/files/alice/'
 TEAM_ROOT = '/nextcloud/remote.php/dav/groupfolders/alice/'
+NEXTCLOUD_PREVIEW = '/nextcloud/index.php/core/preview.png'
+PREVIEW_PNG = b64decode('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGMQDC0HAAFYAN5yXxWBAAAAAElFTkSuQmCC')
+PREVIEW_TEXT_LIMIT = 256 * 1024
+PREVIEW_IMAGE_LIMIT = 4 * 1024 * 1024
 DAV_NS = {'d': 'DAV:', 'oc': 'http://owncloud.org/ns', 'nc': 'http://nextcloud.org/ns'}
 
 
@@ -542,6 +547,183 @@ class FileChunks(httpx.SyncByteStream):
         self.closed = True
 
 
+@pytest.mark.parametrize(('path', 'encoded_path'), [
+    ('/Docs/notes & %2e.MD', b'Docs/notes%20%26%20%252e.MD'),
+    ('/LICENSE', b'LICENSE'),
+    ('/README', b'README'),
+])
+def test_preview_serves_untrusted_text_as_plain_text(setup, path, encoded_path):
+    """Fetch text in the linked DAV root and make markup inert."""
+    client, state, _ = setup
+    connect(client)
+    original = '<svg onload="alert(1)">café</svg>'
+    state['browse_upstream'] = lambda req: httpx.Response(
+        200, content=original.encode('utf-8-sig'), headers={'Content-Type': 'text/plain'},
+    )
+    before = len(state['requests'])
+
+    response = client.get('/preview', params={'path': path})
+
+    assert response.status_code == 200, response.text
+    assert response.text == original
+    assert response.headers['content-type'] == 'text/plain; charset=utf-8'
+    assert response.headers['cache-control'] == 'no-store'
+    assert response.headers['x-content-type-options'] == 'nosniff'
+    assert 'sandbox' in response.headers['content-security-policy']
+    [request] = state['requests'][before:]
+    assert request.method == 'GET'
+    assert request.url.raw_path == ROOT.encode() + encoded_path
+    assert request.headers['accept-encoding'] == 'identity'
+
+
+@pytest.mark.parametrize('path', ['/Photos/a+b.png', '/Docs/report (draft).pdf', '/Folder/财务.xlsx'])
+def test_preview_uses_nextcloud_generated_raster(setup, path):
+    """Use Nextcloud's fixed preview route and current linked credentials."""
+    client, state, _ = setup
+    connect(client)
+    state['browse_upstream'] = lambda req: httpx.Response(
+        200, content=PREVIEW_PNG, headers={'Content-Type': 'image/png'},
+    )
+    before = len(state['requests'])
+
+    response = client.get('/preview', params={'path': path})
+
+    assert response.status_code == 200, response.text
+    assert response.content == PREVIEW_PNG
+    assert response.headers['content-type'] == 'image/png'
+    assert response.headers['cache-control'] == 'no-store'
+    assert response.headers['x-content-type-options'] == 'nosniff'
+    assert 'sandbox' in response.headers['content-security-policy']
+    [request] = state['requests'][before:]
+    assert request.method == 'GET'
+    assert request.url.host == 'cloud.example.test'
+    assert request.url.path == NEXTCLOUD_PREVIEW
+    assert dict(request.url.params) == {
+        'file': path, 'x': '1600', 'y': '1600', 'a': '1',
+        'mode': 'fill', 'forceIcon': '0', 'mimeFallback': '0',
+    }
+    assert request.headers['accept-encoding'] == 'identity'
+    assert 'cookie' not in request.headers
+    assert 'x-nc-preview' not in request.headers
+
+
+@pytest.mark.parametrize(('upstream_status', 'expected'), [(400, 415), (404, 415), (401, 401), (403, 403)])
+def test_preview_unavailable_does_not_override_access_denials(setup, upstream_status, expected):
+    """Report unsupported previews distinctly from Nextcloud access failures."""
+    client, state, _ = setup
+    connect(client)
+    state['browse_upstream'] = lambda req: httpx.Response(upstream_status)
+
+    response = client.get('/preview', params={'path': '/Docs/preview.pdf'})
+
+    assert response.status_code == expected
+    assert isinstance(response.json()['detail'], str)
+
+
+@pytest.mark.parametrize(('media_type', 'payload'), [
+    ('image/svg+xml', b'<svg xmlns="http://www.w3.org/2000/svg"></svg>'),
+    ('application/pdf', b'%PDF-1.6'),
+    ('image/png', b'<html><script>alert(1)</script></html>'),
+    ('image/jpeg', PREVIEW_PNG),
+])
+def test_preview_rejects_non_raster_or_mislabeled_bytes(setup, media_type, payload):
+    """Require the declared raster format to match the response bytes."""
+    client, state, _ = setup
+    connect(client)
+    state['browse_upstream'] = lambda req: httpx.Response(
+        200, content=payload, headers={'Content-Type': media_type},
+    )
+
+    response = client.get('/preview', params={'path': '/Docs/preview.pdf'})
+
+    assert response.status_code == 415
+    assert response.headers['content-type'] == 'application/json'
+    assert payload not in response.content
+
+
+@pytest.mark.parametrize('payload', [b'\xffbad UTF-8', b'abc\x00def'])
+def test_preview_rejects_binary_data_in_text_files(setup, payload):
+    """Do not show binary data as a text preview based only on the file extension."""
+    client, state, _ = setup
+    connect(client)
+    state['browse_upstream'] = lambda req: httpx.Response(200, content=payload)
+
+    response = client.get('/preview', params={'path': '/Docs/report.txt'})
+
+    assert response.status_code == 415
+    assert response.headers['content-type'] == 'application/json'
+
+
+@pytest.mark.parametrize(('path', 'media_type', 'limit'), [
+    ('/large.txt', 'text/plain', PREVIEW_TEXT_LIMIT),
+    ('/large.pdf', 'image/png', PREVIEW_IMAGE_LIMIT),
+])
+@pytest.mark.parametrize('length_known', [False, True])
+def test_preview_bounds_declared_and_streamed_sizes(setup, path, media_type, limit, length_known):
+    """Reject oversized previews even when Nextcloud omits Content-Length."""
+    client, state, _ = setup
+    connect(client)
+    headers = {'Content-Type': media_type}
+    if length_known:
+        headers['Content-Length'] = str(limit + 1)
+    initial = PREVIEW_PNG if media_type == 'image/png' else b''
+    stream = FileChunks([initial] + [b'a' * 65536] * (limit // 65536) + [b'b'])
+    state['browse_upstream'] = lambda req: httpx.Response(200, headers=headers, stream=stream)
+
+    response = client.get('/preview', params={'path': path})
+
+    assert response.status_code == 413
+    assert response.headers['content-type'] == 'application/json'
+    assert stream.closed
+
+
+def test_preview_closes_unexpectedly_encoded_upstream_body(setup):
+    """Reject compressed responses before the preview byte cap can be bypassed."""
+    client, state, _ = setup
+    connect(client)
+    stream = FileChunks([b'invalid gzip'])
+    state['browse_upstream'] = lambda req: httpx.Response(
+        200, headers={'Content-Type': 'image/png', 'Content-Encoding': 'gzip'}, stream=stream,
+    )
+
+    response = client.get('/preview', params={'path': '/diagram.pdf'})
+
+    assert response.status_code == 502
+    assert stream.closed
+
+
+@pytest.mark.parametrize('path', ['/report.txt', '/report.pdf'])
+def test_preview_does_not_follow_upstream_redirects(setup, path):
+    """Never send Nextcloud credentials to a redirect target."""
+    client, state, _ = setup
+    connect(client)
+    state['browse_upstream'] = lambda req: httpx.Response(
+        302, headers={'Location': 'https://other.example.test/preview'},
+    )
+    before = len(state['requests'])
+
+    response = client.get('/preview', params={'path': path})
+
+    assert response.status_code == 502
+    [request] = state['requests'][before:]
+    assert request.url.host == 'cloud.example.test'
+
+
+def test_preview_requires_linked_mailbox_and_valid_file_path(setup):
+    """Reject anonymous, cross-site, other-mailbox, and unsafe preview requests."""
+    client, state, _ = setup
+    connect(client)
+    before = len(state['requests'])
+    params = {'path': '/report.pdf'}
+
+    assert client.get('/preview', params=params, headers={'Cookie': ''}).status_code == 401
+    assert client.get('/preview', params=params, headers={'Sec-Fetch-Site': 'cross-site'}).status_code == 403
+    assert client.get('/preview', params=params, headers=BOB).status_code == 409
+    for path in ('/', '/../report.txt', '/Docs/../report.pdf', '//report.pdf', 'https://other.example.test/preview'):
+        assert client.get('/preview', params={'path': path}).status_code == 400
+    assert len(state['requests']) == before
+
+
 @pytest.mark.parametrize(('chunks', 'headers', 'status'), [
     ([b'12345', b'67890'], {}, 200),
     ([b'12345', b'678901'], {}, 413),
@@ -564,7 +746,7 @@ def test_attachment_validates_stream_before_sending(setup, chunks, headers, stat
 @pytest.mark.parametrize('setup', [100 * 1024 * 1024], indirect=True)
 @pytest.mark.parametrize('cancel', [False, True])
 def test_attachment_capacity_covers_response_send(setup, cancel):
-    """Keep the permit through the downstream send and release it on completion or cancellation."""
+    """Keep the shared file-buffer permit through send and release it afterward."""
     client, state, _ = setup
     connect(client)
 
@@ -594,6 +776,9 @@ def test_attachment_capacity_covers_response_send(setup, cancel):
                 busy = await concurrent_client.get('/attachment', params={'path': '/file'})
                 assert busy.status_code == 503
                 assert busy.headers['cache-control'] == 'no-store'
+                preview_busy = await concurrent_client.get('/preview', params={'path': '/file.txt'})
+                assert preview_busy.status_code == 503
+                assert preview_busy.headers['cache-control'] == 'no-store'
                 assert len(state['requests']) == before
                 assert (await concurrent_client.get('/status')).status_code == 200
                 assert (await concurrent_client.get('/download', params={'path': '/file'})).content == b'x' * 7
@@ -607,6 +792,7 @@ def test_attachment_capacity_covers_response_send(setup, cancel):
                 else:
                     assert (await first).content == b'x' * 7
             assert (await concurrent_client.get('/attachment', params={'path': '/file'})).content == b'x' * 7
+            assert (await concurrent_client.get('/preview', params={'path': '/file.txt'})).content == b'x' * 7
 
     asyncio.run(verify())
 
