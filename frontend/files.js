@@ -15,6 +15,7 @@
   document.head.append(css);
 
   const NAV = '.sg-toolbar-group-last';
+  const NATIVE_MODULE_PATH = /\/(?:Mail|Contacts|Calendar)\/?$/;
   const INPUT = '#mailEditor input#fileInput[type="file"]';
   const NARROW = window.matchMedia('(max-width: 760px)');
   const VIEWS = {
@@ -132,19 +133,50 @@
     for (const request of s.treeRequests ?? []) request.abort();
     s.root.remove();
     s.trigger?.setAttribute('aria-expanded', 'false');
+    s.trigger?.removeAttribute('aria-current');
+    if (s.hostModule) {
+      const {link, disabled, tabIndex} = s.hostModule;
+      link.setAttribute('disabled', disabled);
+      if (tabIndex !== null) link.setAttribute('tabindex', tabIndex);
+    }
+    if (s.nativeSidebar) s.nativeSidebar.inert = s.nativeSidebarWasInert;
     if (s.trigger?.isConnected) s.trigger.focus();
   }
   /** Align the Files workspace with the native top bar and desktop rail. */
   function layout(s) {
     if (!valid(s) || s.input) return;
-    const toolbar = s.trigger.closest('md-toolbar') || s.trigger.closest(NAV);
-    if (toolbar) s.root.style.top = `${Math.max(0, toolbar.getBoundingClientRect().bottom)}px`;
+    // Settings extends its toolbar beneath the module row. Files replaces that lower area.
+    const rowBottom = s.trigger.closest(NAV)?.getBoundingClientRect().bottom;
+    if (rowBottom > 0) s.root.style.top = `${rowBottom}px`;
+    else s.root.style.removeProperty('top');
     const width = s.nativeSidebar ? Number.parseFloat(getComputedStyle(s.nativeSidebar).width) : 0;
     // Measure a rendered rail only. Uninitialized host elements can span the whole page.
     if (width > 0 && width < window.innerWidth / 2 && !NARROW.matches) {
       s.root.style.setProperty('--sf-sidebar-width', `${width}px`);
     }
     else s.root.style.removeProperty('--sf-sidebar-width');
+  }
+
+  /** Make Files the current module until its underlying SOGo view is restored. */
+  function activateWorkspace(s) {
+    s.trigger.setAttribute('aria-current', 'page');
+    const group = s.trigger.closest(NAV);
+    const current = [...group.querySelectorAll(':scope > a.md-icon-button[href][disabled]')].find(link =>
+      link.origin === window.location.origin && NATIVE_MODULE_PATH.test(link.pathname));
+    if (current) {
+      // SOGo disables the link for its selected module. Re-enable it as the way back to that view.
+      s.hostModule = {
+        link: current,
+        disabled: current.getAttribute('disabled'),
+        tabIndex: current.getAttribute('tabindex')
+      };
+      current.removeAttribute('disabled');
+      if (current.tabIndex < 0) current.removeAttribute('tabindex');
+    }
+    if (s.nativeSidebar) {
+      s.nativeSidebarWasInert = s.nativeSidebar.inert;
+      s.nativeSidebar.inert = true;
+    }
   }
 
   /** Read the active SOGo theme and user identity from its native sidebar. */
@@ -244,6 +276,7 @@
     (composer || document.body).append(root);
     active = s;
     trigger.setAttribute('aria-expanded', 'true');
+    if (!input) activateWorkspace(s);
     layout(s);
     (input ? closeButton : title).focus();
     refresh(s);
@@ -710,8 +743,15 @@
       active.drawer.focus();
     } else close();
   }, true);
-  // Close the overlay when choosing a different SOGo module.
+  // Close the overlay when choosing a native SOGo module.
   document.addEventListener('click', e => {
-    if (active && !active.input && e.target.closest(NAV) && !e.target.closest('.sf-nav')) close();
+    const target = e.target;
+    if (!active || active.input || !(target instanceof Element) || !target.closest(NAV) || target.closest('.sf-nav')) return;
+    if (target.closest('a') === active.hostModule?.link && !e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey) {
+      // The selected native module is already mounted under Files, including any unsaved state.
+      e.preventDefault();
+      e.stopPropagation();
+    }
+    close();
   }, true);
 })();

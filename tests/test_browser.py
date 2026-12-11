@@ -13,13 +13,22 @@ FRONT = Path(__file__).resolve().parents[1] / 'frontend'
 BASE = 'http://localhost:8765'
 HTML = '''<!doctype html><html><head><meta charset="utf-8"><title>SOGo fixture</title>
 <style>
+.fixture-toolbar { display: block; height: 64px; }
+.fixture-toolbar-tall { height: 128px; }
+.ng-hide { display: none; }
+.sg-toolbar-group-last { height: 64px; }
+.sg-toolbar-group-last a.md-icon-button { color: rgb(240, 244, 244); }
+.sg-toolbar-group-last a.md-icon-button[disabled] { color: rgb(96, 116, 117); pointer-events: none; }
 md-sidenav.md-sidenav-left > md-toolbar { background-color: rgb(70, 127, 134); color: rgb(240, 244, 244); }
 md-sidenav.md-sidenav-left > md-content { background-color: rgb(215, 218, 223); color: rgb(35, 40, 46); }
 md-sidenav.md-sidenav-left md-list-item.sg-selected { background-color: rgb(249, 251, 253); }
 </style></head><body>
-<md-toolbar><div class="sg-toolbar-group-last"><button><md-icon>email</md-icon></button></div></md-toolbar>
+<md-toolbar class="fixture-toolbar"><div class="sg-toolbar-group-last">
+<a href="/Mail" class="md-icon-button" aria-label="Mail" disabled="disabled" tabindex="-1"><md-icon>email</md-icon></a>
+</div></md-toolbar>
 <md-sidenav class="md-sidenav-left"><md-toolbar><div class="sg-md-title">Alice</div>
-<div class="md-caption">alice@sogo.test</div></md-toolbar>
+<div class="md-caption">alice@sogo.test</div>
+<a href="/Preferences" class="md-icon-button" aria-label="Preferences"><md-icon>settings</md-icon></a></md-toolbar>
 <md-content><md-list-item class="sg-selected">Inbox</md-list-item></md-content></md-sidenav>
 <main>Mail fixture</main><md-dialog id="mailEditor" style="display:none;width:900px;height:650px;position:relative;">
 <div class="sg-mail-editor-attachments"><input type="file" id="fileInput" nv-file-select="nv-file-select" uploader="editor.uploader"></div>
@@ -41,8 +50,14 @@ def fulfill_host(route: 'playwright.Route', path: str) -> bool:
     Returns:
         Whether the request was handled by the host fixture.
     """
-    if path == '/':
-        route.fulfill(body=HTML, content_type='text/html', headers={'Content-Security-Policy': CSP})
+    if path in ('/', '/Mail', '/Preferences'):
+        document = HTML
+        if path == '/Preferences':
+            document = document.replace('class="fixture-toolbar"', 'class="fixture-toolbar fixture-toolbar-tall"')
+            document = document.replace(' disabled="disabled" tabindex="-1"', '')
+            document = document.replace('href="/Preferences" class="md-icon-button"',
+                                        'href="/Preferences" class="md-icon-button ng-hide"')
+        route.fulfill(body=document, content_type='text/html', headers={'Content-Security-Policy': CSP})
     elif path == '/fixture.js':
         route.fulfill(body=FIXTURE, content_type='application/javascript')
     elif path in ('/static/files.js', '/static/files.css'):
@@ -207,6 +222,57 @@ def sidebar_page():
             assert not errors, errors
         finally:
             browser.close()
+
+
+def test_files_replaces_settings_header_below_the_module_row(sidebar_page):
+    """Reopen Files from Settings without leaving the native account header exposed."""
+    page, _ = sidebar_page
+    page.goto(BASE + '/Mail')
+    files_tab = page.get_by_role('button', name='Files', exact=True)
+    workspace = page.get_by_role('region', name='Nextcloud files')
+    native_sidebar = page.locator('md-sidenav.md-sidenav-left')
+    files_tab.click()
+    playwright.expect(native_sidebar).to_have_attribute('inert', '')
+    workspace.get_by_role('link', name='Preferences').click()
+    playwright.expect(page).to_have_url(BASE + '/Preferences')
+    assert page.locator('.fixture-toolbar').bounding_box()['height'] == 128
+
+    files_tab.click()
+
+    playwright.expect(workspace.get_by_text('Alice', exact=True)).to_be_visible()
+    playwright.expect(native_sidebar).to_have_attribute('inert', '')
+    button_row = page.locator('.sg-toolbar-group-last').bounding_box()
+    assert workspace.bounding_box()['y'] == button_row['y'] + button_row['height']
+
+    workspace.get_by_role('button', name='Close').click()
+    playwright.expect(native_sidebar).not_to_have_attribute('inert', '')
+    playwright.expect(workspace).to_have_count(0)
+
+
+def test_files_takes_over_active_tab_from_mail(sidebar_page):
+    """Use Files as the current tab and restore Mail with its existing view state."""
+    page, _ = sidebar_page
+    page.goto(BASE + '/Mail')
+    page.evaluate("document.querySelector('main').dataset.mailState = 'preserved'")
+    mail_tab = page.get_by_role('link', name='Mail')
+    files_tab = page.get_by_role('button', name='Files', exact=True)
+    playwright.expect(mail_tab).to_have_attribute('disabled', 'disabled')
+
+    files_tab.click()
+
+    playwright.expect(files_tab).to_have_attribute('aria-current', 'page')
+    playwright.expect(files_tab).to_have_css('opacity', '0.3')
+    playwright.expect(mail_tab).to_be_enabled()
+    playwright.expect(mail_tab).to_have_css('color', 'rgb(240, 244, 244)')
+    assert mail_tab.evaluate('(link) => link.tabIndex') == 0
+    mail_tab.press('Enter')
+
+    playwright.expect(page.get_by_role('region', name='Nextcloud files')).to_have_count(0)
+    playwright.expect(page).to_have_url(BASE + '/Mail')
+    playwright.expect(mail_tab).to_have_attribute('disabled', 'disabled')
+    playwright.expect(mail_tab).to_have_attribute('tabindex', '-1')
+    playwright.expect(files_tab).not_to_have_attribute('aria-current', 'page')
+    playwright.expect(page.locator('main')).to_have_attribute('data-mail-state', 'preserved')
 
 
 def test_files_sidebar_navigates_views(sidebar_page):

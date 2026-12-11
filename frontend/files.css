@@ -121,7 +121,7 @@
 }
 
 .sf-nextcloud-icon { width: 24px; height: 12px; flex: none; fill: currentColor; }
-.sf-nav[aria-expanded="true"] { opacity: .65; }
+.sf-nav[aria-current="page"] { opacity: .3; }
 
 .sf-material-icon {
   display: inline-block;
