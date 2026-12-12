@@ -470,14 +470,23 @@ def test_files_list_overflow_supports_keyboard_and_outside_dismissal(sidebar_pag
 
     playwright.expect(more).to_have_attribute('aria-expanded', 'true')
     download = actions.get_by_role('menuitem', name='Download')
+    open_cloud = actions.get_by_role('menuitem', name='Open in Nextcloud', exact=True)
     share = actions.get_by_role('menuitem', name='Share link')
-    for action in (download, share):
+    send = actions.get_by_role('menuitem', name='Send by email', exact=True)
+    playwright.expect(actions.get_by_role('menuitem')).to_have_text([
+        'Download', 'Open in Nextcloud', 'Share link', 'Send by email',
+    ])
+    for action in (download, open_cloud, share, send):
         icon = action.locator('svg')
         playwright.expect(icon).to_be_visible()
         playwright.expect(icon).to_have_attribute('aria-hidden', 'true')
     playwright.expect(download).to_be_focused()
     page.keyboard.press('ArrowDown')
+    playwright.expect(open_cloud).to_be_focused()
+    page.keyboard.press('ArrowDown')
     playwright.expect(share).to_be_focused()
+    page.keyboard.press('ArrowDown')
+    playwright.expect(send).to_be_focused()
     page.keyboard.press('Escape')
     playwright.expect(actions).to_be_hidden()
     playwright.expect(more).to_have_attribute('aria-expanded', 'false')
@@ -493,7 +502,8 @@ def test_files_list_overflow_supports_keyboard_and_outside_dismissal(sidebar_pag
     folder_more = table.get_by_role('button', name='More actions for Documents')
     folder_more.click()
     folder_actions = workspace.get_by_role('menu', name='Actions for Documents')
-    playwright.expect(folder_actions.get_by_role('menuitem')).to_have_text(['Share link'])
+    playwright.expect(folder_actions.get_by_role('menuitem')).to_have_text(['Open in Nextcloud', 'Share link'])
+    playwright.expect(folder_actions.get_by_role('menuitem', name='Open in Nextcloud')).to_be_focused()
 
 
 @pytest.mark.parametrize('over_limit', [False, True], ids=['attachable', 'over-limit'])
@@ -526,15 +536,21 @@ def test_picker_list_places_download_and_attach_in_overflow(sidebar_page, over_l
     playwright.expect(row.get_by_role('link', name='Download')).to_have_count(0)
     table.get_by_role('button', name='More actions for Documents').click()
     folder_actions = picker.get_by_role('menu', name='Actions for Documents')
-    playwright.expect(folder_actions.get_by_role('menuitem')).to_have_text(['Share link'])
+    playwright.expect(folder_actions.get_by_role('menuitem')).to_have_text(['Open in Nextcloud', 'Share link'])
+    playwright.expect(folder_actions.get_by_role('menuitem', name='Open in Nextcloud')).to_be_focused()
     page.keyboard.press('Escape')
     more.click()
-    playwright.expect(actions.get_by_role('menuitem')).to_have_text(['Download', 'Share link', 'Attach'])
+    playwright.expect(actions.get_by_role('menuitem')).to_have_text([
+        'Download', 'Open in Nextcloud', 'Share link', 'Attach',
+    ])
     download = actions.get_by_role('menuitem', name='Download')
+    open_cloud = actions.get_by_role('menuitem', name='Open in Nextcloud', exact=True)
     share = actions.get_by_role('menuitem', name='Share link')
     attach = actions.get_by_role('menuitem', name='Attach')
     assert parse_qs(urlsplit(download.get_attribute('href')).query)['path'] == ['/root.txt']
     playwright.expect(download).to_be_focused()
+    page.keyboard.press('ArrowDown')
+    playwright.expect(open_cloud).to_be_focused()
     page.keyboard.press('ArrowDown')
     playwright.expect(share).to_be_focused()
     page.keyboard.press('End')
@@ -957,11 +973,7 @@ def test_create_folder_and_upload_inside_it(sidebar_page, gallery):
         )
         playwright.expect(views.get_by_role('button', name=name, exact=True)).to_be_visible()
     assert len(folders) == 1
-    if gallery:
-        # The centered Share link control covers the middle of hovered cards.
-        new_folder.get_by_text(name, exact=True).click()
-    else:
-        new_folder.click()
+    new_folder.click()
     playwright.expect(workspace.get_by_text('This folder is empty.', exact=True)).to_be_visible()
     with page.expect_file_chooser() as picker:
         workspace.get_by_role('button', name='Upload files', exact=True).click()
@@ -1600,7 +1612,9 @@ def test_files_gallery_switch_renders_thumbnails_without_reloading_the_folder(si
         download = card.get_by_role('link', name='Download')
         share = card.get_by_role('button', name='Share link')
         actions = card.locator('.sf-gallery-actions')
-        for control in (download, share):
+        open_cloud = card.get_by_role('link', name='Open in Nextcloud', exact=True)
+        send = card.get_by_role('button', name='Send by email', exact=True)
+        for control in (download, open_cloud, share, send):
             playwright.expect(control).to_have_text('')
             playwright.expect(control.locator('svg')).to_have_attribute('aria-hidden', 'true')
         assert parse_qs(urlsplit(download.get_attribute('href')).query)['path'] == [path]
@@ -1609,8 +1623,11 @@ def test_files_gallery_switch_renders_thumbnails_without_reloading_the_folder(si
         card.hover()
         playwright.expect(actions).to_have_css('opacity', '1')
         art_box = card.locator('.sf-gallery-art').bounding_box()
-        download_box, share_box = download.bounding_box(), share.bounding_box()
-        assert (download_box['x'] + share_box['x'] + share_box['width']) / 2 == pytest.approx(
+        download_box = download.bounding_box()
+        boxes = [download_box, open_cloud.bounding_box(), share.bounding_box(), send.bounding_box()]
+        left = min(box['x'] for box in boxes)
+        right = max(box['x'] + box['width'] for box in boxes)
+        assert (left + right) / 2 == pytest.approx(
             art_box['x'] + art_box['width'] / 2, abs=1
         )
         assert download_box['y'] + download_box['height'] / 2 == pytest.approx(
@@ -1699,6 +1716,7 @@ def test_attachment_picker_gallery_attaches_original_file(sidebar_page, native_d
         gallery.get_by_role('button', name='Documents', exact=True).click()
         playwright.expect(photo.get_by_role('link', name='Download')).to_be_visible()
         playwright.expect(photo.get_by_role('button', name='Share link')).to_have_count(0)
+        playwright.expect(photo.get_by_role('button', name='Send by email')).to_have_count(0)
         photo.get_by_role('button', name='Attach', exact=True).click()
         expected.append(f'photo & layout.png:{len(original)}')
         playwright.expect(picker).to_have_count(0)
@@ -2172,3 +2190,282 @@ def test_search_pagination_can_retry_a_failed_request(sidebar_page) -> None:
     playwright.expect(first).to_have_count(0)
     playwright.expect(following).to_be_disabled()
     assert requested == [1, 2, 2]
+
+
+@pytest.mark.parametrize('picker', [False, True], ids=['workspace', 'picker'])
+@pytest.mark.parametrize('gallery', [False, True], ids=['list', 'gallery'])
+def test_open_in_nextcloud_preserves_listing_and_draft(sidebar_page, picker: bool, gallery: bool) -> None:
+    """Open exact file and folder paths in an isolated tab without navigating the source."""
+    page, queries = sidebar_page
+    paths = ['/Documents/Budget #1 & 2 + 50%', '/Documents/Résumé & notes #2+.txt']
+    items = [listing_item(paths[0], directory=True), listing_item(paths[1])]
+
+    def serve_documents(route: 'playwright.Route') -> None:
+        """Supply names with URL-sensitive characters only inside the selected folder."""
+        if parse_qs(urlsplit(route.request.url).query).get('path') != ['/Documents']:
+            route.fallback()
+            return
+        queries.append((None, '/Documents', None))
+        route.fulfill(json={'path': '/Documents', 'items': items})
+
+    page.route(BASE + '/SOGo/files-api/list?*', serve_documents)
+    # A new tab's initial navigation is intercepted at context level.
+    page.context.route(BASE + '/SOGo/files-api/open?*',
+                       lambda route: route.fulfill(body='Opened in Nextcloud', content_type='text/html'))
+    page.goto(BASE + '/Mail')
+    if picker:
+        draft = page.locator('#mailEditor')
+        draft.evaluate("(draft) => draft.style.display = 'block'")
+        draft.get_by_role('button', name='Attach from Files').click()
+        files = draft.get_by_role('dialog', name='Attach from Nextcloud')
+    else:
+        page.get_by_role('button', name='Files', exact=True).click()
+        files = page.get_by_role('region', name='Nextcloud files')
+    files.get_by_role('table').get_by_role('button', name='Documents', exact=True).click()
+    playwright.expect(files.get_by_text(items[0]['name'], exact=True)).to_be_visible()
+    if gallery:
+        files.get_by_role('button', name='Gallery view').click()
+        listing = files.get_by_role('list', name='Files gallery')
+    else:
+        listing = files.get_by_role('table')
+
+    for item in items:
+        name = item['name']
+        if gallery:
+            card = listing.get_by_role('listitem').filter(has_text=name)
+            card.hover()
+            if item['type'] == 'directory':
+                # The external link must leave the folder icon available for navigation.
+                folder = card.get_by_role('button', name=name, exact=True)
+                assert folder.evaluate("""button => {
+                    const art = button.querySelector('.sf-gallery-art').getBoundingClientRect();
+                    return button.contains(document.elementFromPoint(
+                        art.left + art.width / 2, art.top + art.height / 2
+                    ));
+                }""")
+            link = card.get_by_role('link', name='Open in Nextcloud', exact=True)
+        else:
+            listing.get_by_role('button', name=f'More actions for {name}', exact=True).press('Enter')
+            link = files.get_by_role('menuitem', name='Open in Nextcloud', exact=True)
+            if item['type'] == 'file':
+                page.keyboard.press('ArrowDown')
+            playwright.expect(link).to_be_focused()
+        playwright.expect(link).to_have_attribute('target', '_blank')
+        assert set(link.get_attribute('rel').split()) == {'noopener', 'noreferrer'}
+        href = urlsplit(link.evaluate('node => node.href'))
+        assert f'{href.scheme}://{href.netloc}{href.path}' == BASE + '/SOGo/files-api/open'
+        assert not href.fragment
+        assert parse_qs(href.query, keep_blank_values=True) == {'path': [item['path']]}
+        with page.context.expect_page() as opened:
+            if gallery:
+                link.click()
+            else:
+                page.keyboard.press('Enter')
+        tab = opened.value
+        try:
+            playwright.expect(tab.get_by_text('Opened in Nextcloud')).to_be_visible()
+            assert tab.url == href.geturl()
+            assert tab.evaluate('window.opener === null && document.referrer === ""')
+        finally:
+            tab.close()
+        playwright.expect(listing.get_by_text(name, exact=True)).to_be_visible()
+        if picker:
+            playwright.expect(draft.locator('#attached > div')).to_have_count(0)
+        assert queries == [(None, '/', None), (None, '/Documents', None)]
+
+
+def open_send_dialog(page: 'playwright.Page', *, gallery: bool = False) -> 'playwright.Locator':
+    """Choose a file in the workspace and open its native email options dialog."""
+    page.goto(BASE + '/Mail')
+    page.get_by_role('button', name='Files', exact=True).click()
+    files = page.get_by_role('region', name='Nextcloud files')
+    files.get_by_role('table').get_by_role('button', name='Documents', exact=True).click()
+    name = 'photo & layout.png'
+    playwright.expect(files.get_by_text(name, exact=True)).to_be_visible()
+    if gallery:
+        files.get_by_role('button', name='Gallery view').click()
+        cards = files.get_by_role('list', name='Files gallery').get_by_role('listitem')
+        folder = cards.filter(has_text='Archive')
+        folder.hover()
+        playwright.expect(folder.get_by_role('button', name='Send by email')).to_have_count(0)
+        card = cards.filter(has_text=name)
+        card.hover()
+        card.get_by_role('button', name='Send by email', exact=True).click()
+    else:
+        files.get_by_role('button', name=f'More actions for {name}', exact=True).click()
+        files.get_by_role('menuitem', name='Send by email', exact=True).click()
+    dialog = page.get_by_role('dialog', name='Send by email', exact=True)
+    playwright.expect(dialog).to_be_visible()
+    return dialog
+
+
+@pytest.mark.parametrize('mode', ['attachment', 'native-drop', 'link', 'oversize'])
+def test_send_by_email_populates_a_new_unsent_draft(sidebar_page, mode: str) -> None:
+    """Hand off original bytes or a public URL to the popup without exposing its password."""
+    page, queries = sidebar_page
+    path = '/Documents/photo & layout.png'
+    share_url = 'https://cloud.example.test/s/share-123'
+    password = 'private fixture password'
+    attachments = []
+    shares = []
+    with_file = mode in ('attachment', 'native-drop')
+    if mode == 'oversize':
+        page.route(BASE + '/SOGo/files-api/status', lambda route: route.fulfill(
+            json={'connected': True, 'account': 'alice', 'attachmentMaxBytes': 4}
+        ))
+    else:
+        # The oversize case uses the native Mail toolbar link as a fallback.
+        page.add_init_script("window.UserMailPath = '/Mail';")
+
+    def serve_attachment(route: 'playwright.Route') -> None:
+        """Return bytes distinguishable from the thumbnail shown in Gallery."""
+        attachments.append(parse_qs(urlsplit(route.request.url).query)['path'][0])
+        route.fulfill(body=b'example', content_type='application/octet-stream')
+
+    def serve_share(route: 'playwright.Route') -> None:
+        """Capture the requested expiration and password before returning the URL."""
+        shares.append(route.request.post_data_json)
+        route.fulfill(json={'url': share_url, 'id': '123'})
+
+    page.route(BASE + '/SOGo/files-api/attachment?*', serve_attachment)
+    page.route(BASE + '/SOGo/files-api/share', serve_share)
+    page.route(BASE + '/SOGo/files-api/thumbnail?*',
+               lambda route: route.fulfill(body=THUMBNAIL_PNG, content_type='image/png'))
+    # Initial popup navigations bypass the original page's routes. Keep this
+    # native composer separate from the hidden editor in the opener.
+    popup_html = '''<!doctype html><meta charset="utf-8">
+    <md-dialog id="mailEditor" style="display:block">
+      <textarea class="plain-text" name="content"></textarea>
+      <div class="sg-mail-editor-attachments">
+        <input type="file" id="fileInput" nv-file-select="nv-file-select" uploader="editor.uploader" multiple>
+      </div>
+      <div id="attached"></div>
+      <button type="button" id="send">Send</button>
+    </md-dialog>
+    <script>
+      const editor = document.querySelector('#mailEditor');
+      editor.querySelector('textarea').addEventListener('input', event => {
+        editor.dataset.body = event.target.value;
+      });
+      async function recordFiles(files) {
+        for (const file of files) {
+          // Angular's uploader expects files created in the composer's own window.
+          if (!(file instanceof File)) throw new Error('Foreign file object');
+          const entry = document.createElement('div');
+          entry.textContent = file.name + ':' + await file.text();
+          editor.querySelector('#attached').append(entry);
+        }
+      }
+      editor.querySelector('#fileInput').addEventListener('change', event => {
+        if (!editor.hasAttribute('nv-file-drop')) recordFiles(event.target.files);
+      });
+      editor.addEventListener('drop', event => {
+        if (event instanceof DragEvent) recordFiles(event.dataTransfer.files);
+      });
+      editor.querySelector('#send').addEventListener('click', () => { editor.dataset.sent = 'yes'; });
+    </script>'''
+    if mode == 'native-drop':
+        popup_html = popup_html.replace('<md-dialog ', '<md-dialog nv-file-drop uploader="editor.uploader" ')
+    page.context.route(BASE + '/Mail/UIxMailPopupView**',
+                       lambda route: route.fulfill(body=popup_html, content_type='text/html'))
+    dialog = open_send_dialog(page, gallery=mode == 'link')
+    attachment = dialog.get_by_role('radio', name='Attachment')
+    link = dialog.get_by_role('radio', name='Share link')
+    if mode == 'oversize':
+        playwright.expect(attachment).to_be_disabled()
+        playwright.expect(link).to_be_checked()
+    else:
+        playwright.expect(attachment).to_be_checked()
+        playwright.expect(dialog.get_by_label('Expires in days')).to_be_hidden()
+        if mode == 'link':
+            link.check()
+    if not with_file:
+        dialog.get_by_label('Expires in days').fill('12')
+        dialog.get_by_label('Password (optional)').fill(password)
+    assert not shares and not attachments
+    with page.context.expect_page() as opened:
+        dialog.get_by_role('button', name='Open draft', exact=True).click()
+    popup = opened.value
+    try:
+        playwright.expect(popup).to_have_url(BASE + '/Mail/UIxMailPopupView#!/Mail/0/new')
+        editor = popup.locator('#mailEditor')
+        body = editor.locator('textarea')
+        if with_file:
+            playwright.expect(editor.locator('#attached > div')).to_have_text(['photo & layout.png:example'])
+            playwright.expect(body).to_have_value('')
+            assert attachments == [path]
+            assert not shares
+        else:
+            playwright.expect(body).to_have_value(re.compile(re.escape(share_url)))
+            value = body.input_value()
+            assert password not in value
+            assert value.count(share_url) == 1
+            playwright.expect(editor).to_have_attribute('data-body', value)
+            playwright.expect(editor.locator('#attached > div')).to_have_count(0)
+            assert shares == [{'path': path, 'days': 12, 'password': password}]
+            assert not attachments
+        playwright.expect(dialog).to_be_hidden()
+        assert editor.get_attribute('data-sent') is None
+        playwright.expect(page.locator('#mailEditor #attached > div')).to_have_count(0)
+        assert queries == [(None, '/', None), (None, '/Documents', None)]
+    finally:
+        if not popup.is_closed():
+            popup.close()
+
+
+@pytest.mark.parametrize('action', ['Cancel', 'Escape', 'blocked'])
+def test_send_by_email_cancellation_and_blocked_popup_avoid_writes(sidebar_page, action: str) -> None:
+    """Prevent orphaned shares when the user cancels or the browser refuses the popup."""
+    page, _ = sidebar_page
+    requests = []
+    page.on('request', lambda request: requests.append(request.url)
+            if urlsplit(request.url).path in ('/SOGo/files-api/share', '/SOGo/files-api/attachment') else None)
+    page.add_init_script("""window.open = () => {
+      document.body.dataset.popupAttempted = 'yes';
+      return null;
+    };""")
+    dialog = open_send_dialog(page)
+    dialog.get_by_role('radio', name='Share link').check()
+    if action == 'blocked':
+        dialog.get_by_role('button', name='Open draft', exact=True).click()
+        playwright.expect(page.locator('body')).to_have_attribute('data-popup-attempted', 'yes')
+        playwright.expect(dialog.get_by_text('Allow pop-ups for SOGo and try again.')).to_be_visible()
+        playwright.expect(dialog.get_by_role('button', name='Open draft', exact=True)).to_be_enabled()
+    else:
+        if action == 'Escape':
+            page.keyboard.press('Escape')
+        else:
+            dialog.get_by_role('button', name='Cancel', exact=True).click()
+        playwright.expect(dialog).to_be_hidden()
+        playwright.expect(page.get_by_role('button', name='More actions for photo & layout.png')).to_be_focused()
+        assert page.locator('body').get_attribute('data-popup-attempted') is None
+    assert requests == []
+
+
+def test_send_by_email_retains_created_link_when_popup_closes(sidebar_page) -> None:
+    """Keep the one successful share available when its intended draft disappears."""
+    page, _ = sidebar_page
+    page.context.route(BASE + '/Mail/UIxMailPopupView**', lambda route: route.fulfill(
+        body='<div id="mailEditor"><textarea class="plain-text" name="content"></textarea></div>',
+        content_type='text/html',
+    ))
+    dialog = open_send_dialog(page)
+    page.evaluate("""() => {
+      const request = window.fetch;
+      window.fetch = (url, options) => {
+        if (url !== '/SOGo/files-api/share') return request(url, options);
+        document.body.dataset.creatingShare = 'yes';
+        return new Promise(resolve => {
+          window.completeShare = () => resolve(Response.json({url: 'https://cloud.example.test/s/ready'}));
+        });
+      };
+    }""")
+    dialog.get_by_role('radio', name='Share link').check()
+    with page.context.expect_page() as opened:
+        dialog.get_by_role('button', name='Open draft').click()
+    playwright.expect(page.locator('body')).to_have_attribute('data-creating-share', 'yes')
+    opened.value.close()
+    page.evaluate('window.completeShare()')
+    playwright.expect(dialog.get_by_label('Share URL')).to_have_value('https://cloud.example.test/s/ready')
+    playwright.expect(dialog.get_by_role('button', name='Copy link')).to_be_visible()
+    playwright.expect(dialog.get_by_role('button', name='Open draft')).to_have_count(0)

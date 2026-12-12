@@ -53,6 +53,7 @@
   }
   // Filled 24px Material Icons from Google's material-design-icons repository (Apache-2.0).
   const ICONS = {
+    email: 'M20 4H4c-1.1 0-1.99.9-1.99 2L2 18c0 1.1.9 2 2 2h16c1.1 0 2-.9 2-2V6c0-1.1-.9-2-2-2zm0 4l-8 5-8-5V6l8 5 8-5v2z',
     search: 'M15.5 14h-.79l-.28-.27C15.41 12.59 16 11.11 16 9.5 16 5.91 13.09 3 9.5 3S3 5.91 3 9.5 5.91 16 9.5 16c1.61 0 3.09-.59 4.23-1.57l.27.28v.79l5 4.99L20.49 19l-4.99-5zm-6 0C7.01 14 5 11.99 5 9.5S7.01 5 9.5 5 14 7.01 14 9.5 11.99 14 9.5 14z',
     arrow_back: 'M20 11H7.83l5.59-5.59L12 4l-8 8 8 8 1.41-1.41L7.83 13H20v-2z',
     folder: 'M10 4H4c-1.1 0-1.99.9-1.99 2L2 18c0 1.1.9 2 2 2h16c1.1 0 2-.9 2-2V8c0-1.1-.9-2-2-2h-8l-2-2z',
@@ -62,6 +63,7 @@
     more_vert: 'M12 8c1.1 0 2-.9 2-2s-.9-2-2-2-2 .9-2 2 .9 2 2 2zm0 2c-1.1 0-2 .9-2 2s.9 2 2 2 2-.9 2-2-.9-2-2-2zm0 6c-1.1 0-2 .9-2 2s.9 2 2 2 2-.9 2-2-.9-2-2-2z',
     close: 'M19 6.41L17.59 5 12 10.59 6.41 5 5 6.41 10.59 12 5 17.59 6.41 19 12 13.41 17.59 19 19 17.59 13.41 12z',
     file_download: 'M19 9h-4V3H9v6H5l7 7 7-7zM5 18v2h14v-2H5z',
+    open_in_new: 'M19 19H5V5h7V3H5c-1.11 0-2 .9-2 2v14c0 1.1.89 2 2 2h14c1.1 0 2-.9 2-2v-7h-2v7zM14 3v2h3.59l-9.83 9.83 1.41 1.41L19 6.41V10h2V3h-7z',
     attach_file: 'M16.5 6v11.5c0 2.21-1.79 4-4 4s-4-1.79-4-4V5c0-1.38 1.12-2.5 2.5-2.5s2.5 1.12 2.5 2.5v10.5c0 .55-.45 1-1 1s-1-.45-1-1V6H10v9.5c0 1.38 1.12 2.5 2.5 2.5s2.5-1.12 2.5-2.5V5c0-2.21-1.79-4-4-4S7 2.79 7 5v12.5c0 3.04 2.46 5.5 5.5 5.5s5.5-2.46 5.5-5.5V6h-1.5z',
     link: 'M3.9 12c0-1.71 1.39-3.1 3.1-3.1h4V7H7c-2.76 0-5 2.24-5 5s2.24 5 5 5h4v-1.9H7c-1.71 0-3.1-1.39-3.1-3.1zM8 13h8v-2H8v2zm9-6h-4v1.9h4c1.71 0 3.1 1.39 3.1 3.1s-1.39 3.1-3.1 3.1h-4V17h4c2.76 0 5-2.24 5-5s-2.24-5-5-5z',
     person: 'M12 12c2.21 0 4-1.79 4-4s-1.79-4-4-4-4 1.79-4 4 1.79 4 4 4zm0 2c-2.67 0-8 1.34-8 4v2h16v-2c0-2.66-5.33-4-8-4z',
@@ -1262,7 +1264,7 @@
     browse(s, item.path, view, null);
   }
 
-  /** Check the known file size against the current picker's limit. */
+  /** Check the known file size against the bridge's per-attachment limit. */
   function exceedsAttachmentLimit(s, item) {
     return item.size != null && item.size > s.limit;
   }
@@ -1305,15 +1307,30 @@
     return attach;
   }
 
-  /** Create the download and sharing controls available for this entry. */
+  /** Resolve the internal Nextcloud link on demand, leaving the draft or listing in place. */
+  function nextcloudLink(item) {
+    const link = el('a', 'Open in Nextcloud', 'md-button sf-button');
+    link.href = url('/open', item.path);
+    link.target = '_blank';
+    link.rel = 'noopener noreferrer';
+    return link;
+  }
+
+  /** Keep action order and icons consistent between List menus and Gallery cards. */
   function secondaryActions(s, item, canShare) {
     const actions = [];
-    if (item.type !== 'directory') actions.push(downloadLink(item));
-    if (canShare) actions.push(button('Share link', event => {
-      const returnFocus = s.rowMenu?.trigger ?? event.currentTarget;
-      closeRowMenu(s);
-      shareForm(s, item, returnFocus);
-    }));
+    if (item.type !== 'directory') actions.push({control: downloadLink(item), icon: 'file_download'});
+    actions.push({control: nextcloudLink(item), icon: 'open_in_new'});
+    const dialogAction = (label, icon, email) => {
+      const control = button(label, event => {
+        const returnFocus = s.rowMenu?.trigger ?? event.currentTarget;
+        closeRowMenu(s);
+        shareForm(s, item, returnFocus, {email});
+      });
+      actions.push({control, icon});
+    };
+    if (canShare) dialogAction('Share link', 'link', false);
+    if (!s.input && item.type === 'file') dialogAction('Send by email', 'email', true);
     return actions;
   }
 
@@ -1358,18 +1375,18 @@
     menu.id = 'sf-row-menu';
     menu.setAttribute('role', 'menu');
     menu.setAttribute('aria-label', `Actions for ${item.name}`);
-    const actions = secondaryActions(s, item, true);
-    const attach = s.input && item.type !== 'directory' ? attachmentButton(s, item, true) : null;
-    if (attach) actions.push(attach);
-    for (const control of actions) {
-      const downloadsFile = control instanceof HTMLAnchorElement;
-      const icon = downloadsFile ? 'file_download' : attach === control ? 'attach_file' : 'link';
+    const entries = secondaryActions(s, item, true);
+    if (s.input && item.type !== 'directory') {
+      entries.push({control: attachmentButton(s, item, true), icon: 'attach_file'});
+    }
+    const actions = entries.map(entry => entry.control);
+    for (const {control, icon} of entries) {
       control.prepend(materialIcon(icon));
       control.setAttribute('role', 'menuitem');
       control.tabIndex = -1;
-      if (downloadsFile) {
+      if (control instanceof HTMLAnchorElement) {
         control.addEventListener('click', () => {
-          // Let the browser activate the download before removing its link.
+          // Let the browser activate the link before removing it from the document.
           setTimeout(() => {
             if (s.rowMenu?.menu === menu) closeRowMenu(s, true);
           }, 0);
@@ -1581,9 +1598,8 @@
       const details = [size(item.size), humanDate(item.modified)].filter(Boolean);
       if (details.length) card.append(el('p', details.join(' · '), 'sf-gallery-details'));
       const actions = el('div', undefined, 'sf-gallery-actions');
-      for (const control of secondaryActions(s, item, !s.input)) {
+      for (const {control, icon} of secondaryActions(s, item, !s.input)) {
         const label = control.textContent;
-        const icon = control instanceof HTMLAnchorElement ? 'file_download' : 'link';
         control.setAttribute('aria-label', label);
         control.title = label;
         control.classList.add('sf-icon-button');
@@ -1602,9 +1618,8 @@
     return gallery;
   }
 
-  /** Find the editable message body belonging to the current picker. */
-  function draftLinkTarget(s) {
-    const draft = s.root.parentElement;
+  /** Find the editable body of the specified native composer. */
+  function draftLinkTarget(draft) {
     const plain = draft?.querySelector('textarea.plain-text[name="content"]');
     if (plain && !plain.readOnly && !plain.disabled) return {node: plain};
 
@@ -1617,8 +1632,8 @@
   }
 
   /** Insert a link at the draft caret without replacing selected text. */
-  function insertDraftLink(s, target, name, url) {
-    const current = draftLinkTarget(s);
+  function insertDraftLink(draft, target, name, url) {
+    const current = draftLinkTarget(draft);
     if (current?.node !== target.node || current.editor !== target.editor) return false;
     const {node, editor} = target;
     if (editor) {
@@ -1642,17 +1657,124 @@
     return true;
   }
 
-  /** Dismiss sharing settings and return focus to the entry when requested. */
+  /** Resolve SOGo's native new-message route without putting file data in the URL. */
+  function newMessageURL() {
+    const mail = document.querySelector(NAV + ' a[href$="/Mail"]');
+    for (const path of [window.UserMailPath, mail?.href]) {
+      if (typeof path !== 'string' || !path) continue;
+      let base;
+      try { base = new URL(path, document.baseURI); } catch (_) { continue; }
+      if (base.origin !== location.origin || base.username || base.password || !/\/Mail\/?$/.test(base.pathname)) continue;
+      base.pathname = base.pathname.replace(/\/?$/, '/UIxMailPopupView');
+      base.search = '';
+      base.hash = '!/Mail/0/new';
+      return base;
+    }
+    throw new Error('Open the Mail module and try again.');
+  }
+
+  /** Open a fresh composer during the click and wait for its asynchronous editor setup. */
+  async function newDraft(asLink, signal) {
+    const destination = newMessageURL();
+    const popup = window.open(destination.href, '_blank', 'popup,width=960,height=760,resizable=yes,scrollbars=yes');
+    if (!popup) throw new Error('Allow pop-ups for SOGo and try again.');
+    const deadline = Date.now() + 20000;
+    while (Date.now() < deadline) {
+      signal.throwIfAborted();
+      if (popup.closed) throw new Error('The new draft was closed.');
+      let doc;
+      try { doc = popup.document; }
+      catch (_) { throw new Error('SOGo left the new draft. Check your sign-in and try again.'); }
+      if (doc.URL !== 'about:blank' && doc.URL !== destination.href) {
+        throw new Error('SOGo left the new draft. Check your sign-in and try again.');
+      }
+      const editor = doc.querySelector('#mailEditor');
+      const target = asLink ? draftLinkTarget(editor) : editor?.querySelector(INPUT);
+      if (target && editor.getClientRects().length) return {popup, editor, target, destination};
+      await new Promise(resolve => setTimeout(resolve, 100));
+    }
+    throw new Error('The new draft did not finish loading. Check the SOGo window.');
+  }
+
+  /** Do not deliver a file to a closed, replaced or navigated composer. */
+  function currentDraft(draft) {
+    try {
+      return !draft.popup.closed && draft.popup.location.href === draft.destination.href &&
+        draft.popup.document.querySelector('#mailEditor') === draft.editor;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  /** Dismiss sharing or email settings and return focus to the entry when requested. */
   function closeShareForm(s, restoreFocus = false) {
     const {shareDialog, shareTrigger} = s;
+    s.composeRequest?.abort();
+    s.composeRequest = null;
     if (shareDialog.open) shareDialog.close();
     shareDialog.replaceChildren();
     s.shareTrigger = null;
     if (restoreFocus && shareTrigger?.isConnected) shareTrigger.focus({preventScroll: true});
   }
 
-  /** Present the selected item's sharing settings and handle link creation. */
-  function shareForm(s, item, trigger) {
+  /** Present a choice of delivery methods before creating a draft or public link. */
+  function deliveryChoices(s, item, settings) {
+    const group = el('fieldset', undefined, 'sf-delivery');
+    group.append(el('legend', 'Include as'));
+    const radio = text => {
+      const label = el('label');
+      const input = el('input');
+      input.type = 'radio';
+      input.name = 'sf-delivery';
+      label.append(input, text);
+      group.append(label);
+      return input;
+    };
+    const attachment = radio('Attachment');
+    const link = radio('Share link');
+    attachment.disabled = exceedsAttachmentLimit(s, item);
+    attachment.checked = !attachment.disabled;
+    link.checked = attachment.disabled;
+    if (attachment.disabled) group.append(el('p', `File exceeds the ${size(s.limit)} attachment limit.`));
+    settings.hidden = !link.checked;
+    group.addEventListener('change', () => { settings.hidden = !link.checked; });
+    return {group, link};
+  }
+
+  /** Create one public link, preserving uncertain outcomes instead of silently retrying. */
+  async function createShareLink(options) {
+    try {
+      const result = await call('/share', 'POST', options);
+      if (typeof result?.url !== 'string') throw new Error(SHARE_OUTCOME_UNKNOWN);
+      const url = new URL(result.url);
+      if (url.protocol !== 'https:' || url.username || url.password) throw new Error(SHARE_OUTCOME_UNKNOWN);
+      return url.href;
+    } catch (error) {
+      if (error instanceof TypeError || error instanceof SyntaxError) throw new Error(SHARE_OUTCOME_UNKNOWN);
+      throw error;
+    }
+  }
+
+  /** Offer the existing link for copying if a draft disappears or rejects insertion. */
+  function showCreatedLink(s, url, {content, actions, feedback, report}, missedDraft) {
+    const input = el('input');
+    input.type = 'text';
+    input.readOnly = true;
+    input.value = url;
+    input.setAttribute('aria-label', 'Share URL');
+    const copy = button('Copy link', async () => {
+      try { await navigator.clipboard.writeText(input.value); report('Link copied.'); }
+      catch (_) { input.focus(); input.select(); report('Select and copy the link manually.'); }
+    });
+    const done = button('Done', () => closeShareForm(s, true));
+    content.replaceChildren(el('strong', 'Share link created'), input, feedback);
+    actions.replaceChildren(copy, done);
+    input.focus();
+    report(missedDraft ? 'Link created. Copy it to add it to your draft.' : 'Manage or revoke this link in Nextcloud.', missedDraft);
+  }
+
+  /** Present the standalone share or email dialog with the same link policy controls. */
+  function shareForm(s, item, trigger, {email = false} = {}) {
     if (s.input && s.busy) return;
     closeShareForm(s);
     s.shareTrigger = trigger;
@@ -1672,64 +1794,95 @@
     const pwLabel = el('label', 'Password (optional) ');
     const pw = el('input'); pw.type = 'password'; pw.maxLength = 256; pw.autocomplete = 'new-password';
     pwLabel.append(pw);
-    const submit = button(s.input ? 'Create and insert link' : 'Create link', async () => {
-      if (!days.reportValidity() || submit.disabled || (s.input && s.busy)) return;
-      const target = s.input ? draftLinkTarget(s) : null;
+    const settings = el('div', undefined, 'sf-link-settings');
+    settings.append(el('p', 'Anyone with the link can access this item until the link expires, subject to Nextcloud policy. Use a password for sensitive files.'), daysLabel, pwLabel);
+    const delivery = email ? deliveryChoices(s, item, settings) : null;
+    const submit = button(email ? 'Open draft' : s.input ? 'Create and insert link' : 'Create link', async () => {
+      const asLink = !email || delivery.link.checked;
+      if (submit.disabled || (s.input && s.busy) || (asLink && !days.reportValidity())) return;
+      const target = s.input ? draftLinkTarget(s.root.parentElement) : null;
       if (s.input && !target) {
         report('The draft editor is unavailable. Return to the message body and reopen the picker.', true);
         return;
       }
       submit.disabled = true;
       if (s.input) s.busy = true;
-      report('Creating link…');
+      const request = email ? new AbortController() : null;
+      s.composeRequest = request;
+      if (delivery) delivery.group.disabled = true;
+      const options = {path:item.path, days:Number(days.value), password:pw.value || null};
+      days.disabled = pw.disabled = true;
+      report(email ? 'Opening a new draft…' : 'Creating link…');
       try {
-        const result = await call('/share', 'POST', {path:item.path, days:Number(days.value), password:pw.value || null});
-        if (typeof result?.url !== 'string') throw new Error(SHARE_OUTCOME_UNKNOWN);
-        const url = new URL(result.url);
-        if (url.protocol !== 'https:' || url.username || url.password) throw new Error(SHARE_OUTCOME_UNKNOWN);
+        const draft = email ? await newDraft(asLink, request.signal) : null;
+        if (draft && !asLink) {
+          report('Preparing attachment…');
+          const file = await attachmentFile(s, item, request.signal);
+          if (request.signal.aborted) return;
+          if (!currentDraft(draft) || !draft.target.isConnected) throw new Error('The new draft is no longer available.');
+          handOffAttachment(draft.editor, draft.target, file);
+          closeShareForm(s, true);
+          tell(s, 'Check that the attachment finishes uploading in the new draft before sending.');
+          draft.popup.focus();
+          return;
+        }
+        if (draft) report('Creating link…');
+        const url = await createShareLink(options);
         if (!valid(s) || version !== s.seq) return;
         if (!shareDialog.contains(submit)) { tell(s, 'Link created. Manage it in Nextcloud if needed.'); return; }
         let inserted = false;
-        if (target) {
-          try { inserted = insertDraftLink(s, target, item.name, url.href); }
+        if (target || (draft && currentDraft(draft))) {
+          try { inserted = insertDraftLink(draft?.editor ?? s.root.parentElement, draft?.target ?? target, item.name, url); }
           catch (_) { /* A successful share is still available to copy if the editor rejects it. */ }
         }
         if (inserted) {
+          if (draft) {
+            closeShareForm(s, true);
+            tell(s, 'Link added to the new draft. Manage or revoke it in Nextcloud.');
+            draft.popup.focus();
+            return;
+          }
           close();
           if (target.editor) target.editor.editing.view.focus();
           else target.node.focus();
           return;
         }
-        const input = el('input'); input.type = 'text'; input.readOnly = true; input.value = url.href;
-        input.setAttribute('aria-label', 'Share URL');
-        const copy = button('Copy link', async () => {
-          try { await navigator.clipboard.writeText(input.value); report('Link copied.'); }
-          catch (_) { input.focus(); input.select(); report('Select and copy the link manually.'); }
-        });
-        const done = button('Done', () => closeShareForm(s, true));
-        content.replaceChildren(el('strong', 'Share link created'), input, feedback);
-        actions.replaceChildren(copy, done);
-        input.focus();
-        report(target ? 'Link created. Copy it to add it to your draft.' : 'Manage or revoke this link in Nextcloud.', Boolean(target));
+        showCreatedLink(s, url, {content, actions, feedback, report}, Boolean(target || draft));
       } catch (e) {
-        const detail = e instanceof TypeError || e instanceof SyntaxError ? SHARE_OUTCOME_UNKNOWN : e.message;
-        if (version === s.seq) report(detail, true);
+        if (request?.signal.aborted && e.name === 'AbortError') return;
+        if (version === s.seq) report(e.message, true);
       }
       finally {
         pw.value = '';
+        days.disabled = pw.disabled = false;
+        if (delivery) delivery.group.disabled = false;
+        if (s.composeRequest === request) s.composeRequest = null;
         submit.disabled = false;
         if (s.input) s.busy = false;
       }
     }, 'sf-primary');
-    content.append(el('strong', `Create public read-only link for ${item.name}`), el('p', 'Anyone with the link can access this item until the link expires, subject to Nextcloud policy. Use a password for sensitive files.'), daysLabel, pwLabel);
+    content.append(el('strong', email ? item.name : `Create public read-only link for ${item.name}`));
+    if (delivery) content.append(delivery.group);
+    content.append(settings);
     const cancel = button('Cancel', () => closeShareForm(s, true));
-    const title = el('h2', 'Share link', 'sf-action-dialog-title');
+    const title = el('h2', email ? 'Send by email' : 'Share link', 'sf-action-dialog-title');
     title.id = 'sf-share-dialog-title';
     content.append(feedback);
     actions.append(cancel, submit);
     shareDialog.append(title, content, actions);
     shareDialog.showModal();
-    days.focus();
+    if (delivery) delivery.group.querySelector(':checked').focus();
+    else days.focus();
+  }
+  /** Fetch the original bytes with the same size checks for new and existing drafts. */
+  async function attachmentFile(s, item, signal) {
+    if (exceedsAttachmentLimit(s, item)) throw new Error('File exceeds attachment limit.');
+    const res = await fetch(url('/attachment', item.path), {signal, credentials:'same-origin', cache:'no-store', redirect:'error', headers:{'X-SOGo-Files':'1'}});
+    if (res.status === 503) throw new Error('Attachments are temporarily unavailable. Try again shortly.');
+    if (!res.ok) throw new Error(`Attachment fetch failed (${res.status}). Download manually or share a link instead.`);
+    const blob = await res.blob();
+    if (blob.size > s.limit) throw new Error('Attachment size exceeds limit.');
+    return new File([blob], item.name, {type:'application/octet-stream'});
   }
   /**
    * Hand one file to the native uploader for this draft.
@@ -1739,11 +1892,13 @@
    * @param {File} file Original downloaded file to enqueue.
    */
   function handOffAttachment(editor, input, file) {
-    const transfer = new DataTransfer();
-    transfer.items.add(file);
-    if (editor.matches('[nv-file-drop][uploader]') && typeof DragEvent === 'function') {
+    // The native uploader checks File instances against its own window's constructor.
+    const host = editor.ownerDocument.defaultView;
+    const transfer = new host.DataTransfer();
+    transfer.items.add(file instanceof host.File ? file : new host.File([file], file.name, {type: file.type}));
+    if (editor.matches('[nv-file-drop][uploader]') && typeof host.DragEvent === 'function') {
       // The drop handler queues files without replacing the native file input.
-      editor.dispatchEvent(new DragEvent('drop', {dataTransfer: transfer, cancelable: true}));
+      editor.dispatchEvent(new host.DragEvent('drop', {dataTransfer: transfer, cancelable: true}));
       return;
     }
 
@@ -1756,7 +1911,7 @@
       if (input.files.length !== 1 || input.files[0].name !== file.name) {
         throw new Error('Browser rejected the attachment.');
       }
-      input.dispatchEvent(new Event('change', {bubbles:true}));
+      input.dispatchEvent(new host.Event('change', {bubbles:true}));
     } finally {
       input.value = '';
       if (multiple !== null) input.setAttribute('multiple', multiple);
@@ -1787,13 +1942,9 @@
     if (trigger) trigger.disabled = true;
     tell(s, `Downloading ${item.name} for this draft…`);
     try {
-      const res = await fetch(url('/attachment', item.path), {credentials:'same-origin', cache:'no-store', redirect:'error', headers:{'X-SOGo-Files':'1'}});
-      if (res.status === 503) throw new Error('Attachments are temporarily unavailable. Try again shortly.');
-      if (!res.ok) throw new Error(`Attachment fetch failed (${res.status}). Download manually or share a link instead.`);
-      const blob = await res.blob();
-      if (blob.size > s.limit) throw new Error('Attachment size exceeds limit.');
+      const file = await attachmentFile(s, item);
       if (!valid(s) || !input.isConnected || !input.matches(INPUT) || input.closest('#mailEditor') !== editor) return;
-      handOffAttachment(editor, input, new File([blob], item.name, {type:'application/octet-stream'}));
+      handOffAttachment(editor, input, file);
       close();
       // Do not infer success from dispatchEvent. SOGo owns upload, progress and errors.
       if (s.attachmentDebugNotice && editor.isConnected) {

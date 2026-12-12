@@ -412,6 +412,7 @@ md-icon.sf-preferences-icon { display: grid; place-items: center; }
 }
 
 .sf-gallery-card {
+  container-type: inline-size;
   --sf-gallery-thumbnail-ratio: 3 / 2;
   position: relative;
   display: flex;
@@ -465,10 +466,17 @@ md-icon.sf-preferences-icon { display: grid; place-items: center; }
   display: flex;
   align-items: center;
   justify-content: center;
-  gap: 8px;
+  gap: 4px;
   aspect-ratio: var(--sf-gallery-thumbnail-ratio);
   pointer-events: none;
   transition: opacity 120ms ease;
+}
+
+/* Keep the folder icon and its central click target available for navigation. */
+.sf-gallery-folder ~ .sf-gallery-actions {
+  align-items: flex-start;
+  justify-content: flex-end;
+  padding: 6px;
 }
 
 .sf-panel .sf-gallery-actions .sf-icon-button {
@@ -483,6 +491,10 @@ md-icon.sf-preferences-icon { display: grid; place-items: center; }
 .sf-panel .sf-gallery-actions .sf-icon-button:hover,
 .sf-panel .sf-gallery-actions .sf-icon-button:focus-visible { background: rgb(0 0 0 / 80%); }
 .sf-gallery-actions .sf-material-icon { width: 20px; height: 20px; }
+@container (width < 180px) {
+  .sf-gallery-actions { gap: 2px; }
+  .sf-panel .sf-gallery-actions .sf-icon-button { min-width: 34px; width: 34px; padding: 6px; }
+}
 .sf-gallery-attachment { margin-top: auto; padding: 4px 4px 5px; }
 .sf-gallery-attachment .sf-button { font-size: 14px; padding: 8px; }
 
@@ -516,6 +528,20 @@ md-icon.sf-preferences-icon { display: grid; place-items: center; }
   font-weight: 500;
 }
 .sf-action-dialog-body { display: grid; gap: 12px; padding: 16px; overflow-wrap: anywhere; }
+.sf-link-settings { display: grid; gap: 12px; }
+.sf-delivery {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px 20px;
+  border: 0;
+  margin: 0;
+  padding: 0;
+}
+.sf-delivery legend { padding: 0 0 8px; color: var(--sf-muted); }
+.sf-delivery input { accent-color: var(--sf-accent); margin: 0; }
+.sf-delivery label { cursor: pointer; }
+.sf-delivery label:has(:disabled) { color: var(--sf-muted); cursor: default; }
+.sf-delivery p { color: var(--sf-muted); font-size: 14px; }
 .sf-action-dialog-body p { margin: 0; }
 .sf-action-dialog-body label { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
 .sf-action-dialog-body input {

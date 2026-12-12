@@ -18,7 +18,7 @@ import httpx
 from defusedxml import ElementTree as ET
 from defusedxml.common import DefusedXmlException
 from fastapi import Depends, FastAPI, HTTPException, Query, Request
-from fastapi.responses import JSONResponse, Response, StreamingResponse
+from fastapi.responses import JSONResponse, RedirectResponse, Response, StreamingResponse
 from pydantic import BaseModel, Field, SecretStr
 from starlette.concurrency import run_in_threadpool
 from starlette.requests import ClientDisconnect
@@ -34,6 +34,7 @@ NAMESPACES = 'xmlns:d="DAV:" xmlns:oc="http://owncloud.org/ns" xmlns:nc="http://
 FILE_PROPERTIES = ('<d:resourcetype/><d:getcontentlength/><d:getlastmodified/>'
                    '<d:getcontenttype/><oc:permissions/>')
 FILE_PROPFIND = f'<d:propfind {NAMESPACES}><d:prop>{FILE_PROPERTIES}</d:prop></d:propfind>'.encode()
+FILE_ID_PROPFIND = f'<d:propfind {NAMESPACES}><d:prop><oc:fileid/></d:prop></d:propfind>'.encode()
 MOUNT_PROPFIND = (
     f'<d:propfind {NAMESPACES}><d:prop>{FILE_PROPERTIES}'
     '<oc:owner-id/><nc:mount-type/></d:prop></d:propfind>'
@@ -1059,6 +1060,35 @@ def create_app(
         except OSError:
             fail(503, 'Temporary upload storage is unavailable')
         return {'path': path}
+
+    @app.get('/open')
+    def open_in_nextcloud(path: str, user: str = Depends(identity)) -> RedirectResponse:
+        """Resolve the selected file or folder to a private Nextcloud web link.
+
+        Args:
+            path: Absolute path within the linked user's file root.
+            user: Primary mailbox authenticated by the SOGo session.
+
+        Returns:
+            A redirect requiring the browser's own Nextcloud session.
+
+        Raises:
+            HTTPException: The selection is invalid or its ID cannot be verified.
+        """
+        target = parts(path)
+        if not target:
+            fail(400, 'Select a file or subdirectory to open')
+        cred = account(user)
+        _, content = request('PROPFIND', dav_url(cred, path), cred, expected=(207,),
+                             headers={**XML_HEADERS, 'Depth': '0'}, content=FILE_ID_PROPFIND)
+        # Never use the DAV href itself as a browser redirect target.
+        matches = [props.get(OC + 'fileid') for names, props in read_properties(content, root(cred))
+                   if names == target]
+        element = matches[0] if len(matches) == 1 else None
+        file_id = element.text if element is not None and not len(element) else None
+        if not file_id or not re.fullmatch(r'[1-9][0-9]{0,18}', file_id):
+            fail(502, 'Nextcloud returned an invalid file ID')
+        return RedirectResponse(f'{nc}/index.php/f/{file_id}', status_code=303)
 
     def open_file(path, user):
         names = parts(path)

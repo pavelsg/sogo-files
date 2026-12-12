@@ -163,6 +163,84 @@ def connect(client):
     assert r.json() == {'connected': True}
 
 
+@pytest.mark.parametrize(('path', 'encoded_path', 'directory'), [
+    ('/Docs/Café #1 & 50%.pdf', 'Docs/Caf%C3%A9%20%231%20%26%2050%25.pdf', False),
+    ('/My files/Plans/', 'My%20files/Plans', True),
+])
+def test_open_in_nextcloud_resolves_private_link(setup, path: str, encoded_path: str, directory: bool) -> None:
+    """Resolve the exact DAV path and redirect without forwarding credentials or filenames."""
+    client, state, _ = setup
+    connect(client)
+    href = ROOT + encoded_path + ('/' if directory else '')
+    if directory:
+        href = 'https://cloud.example.test' + href
+    data = listing(
+        xml_entry(ROOT + 'other', properties='<oc:fileid>100</oc:fileid>'),
+        xml_entry(href, directory, properties='<oc:fileid>12345678901</oc:fileid>'),
+    )
+    state['browse_upstream'] = lambda req: httpx.Response(207, content=data)
+    before = len(state['requests'])
+    response = client.get('/open', params={'path': path}, follow_redirects=False)
+    assert response.status_code == 303
+    assert response.headers['location'] == NC + '/index.php/f/12345678901'
+    assert response.headers['referrer-policy'] == 'no-referrer'
+    assert response.headers['cache-control'] == 'no-store'
+    assert not response.content
+    assert 'secret-app-pass' not in str(response.headers)
+    assert 'set-cookie' not in response.headers
+    request, = state['requests'][before:]
+    assert request.method == 'PROPFIND' and request.headers['depth'] == '0'
+    assert request.url.raw_path == (ROOT + encoded_path).encode()
+    assert 'cookie' not in request.headers
+    body = ElementTree.fromstring(request.content)
+    assert [prop.tag for prop in body.findall('d:prop/*', DAV_NS)] == ['{http://owncloud.org/ns}fileid']
+
+
+@pytest.mark.parametrize('file_id', [
+    '', '0', '-1', '12345678901234567890', '١٢', '12.3', '123/path', '123?token=x', '12<d:href/>',
+])
+def test_open_rejects_malformed_file_ids(setup, file_id: str) -> None:
+    """Allow only positive ASCII decimal IDs in browser redirects."""
+    client, state, _ = setup
+    connect(client)
+    data = listing(xml_entry(ROOT + 'doc', properties=f'<oc:fileid>{file_id}</oc:fileid>'))
+    state['browse_upstream'] = lambda req: httpx.Response(207, content=data)
+    response = client.get('/open?path=/doc', follow_redirects=False)
+    assert response.status_code == 502
+    assert 'location' not in response.headers
+
+
+@pytest.mark.parametrize('data', [
+    listing(xml_entry(ROOT + 'doc')),
+    listing(xml_entry(ROOT + 'doc', status='403 Forbidden', properties='<oc:fileid>123</oc:fileid>')),
+    listing(xml_entry(ROOT + 'doc/child', properties='<oc:fileid>123</oc:fileid>')),
+    listing(xml_entry('https://other.example.test' + ROOT + 'doc', properties='<oc:fileid>123</oc:fileid>')),
+    listing(xml_entry(ROOT + 'doc', properties='<oc:fileid>123</oc:fileid>'),
+            xml_entry(ROOT + 'doc', properties='<oc:fileid>456</oc:fileid>')),
+])
+def test_open_requires_one_successful_exact_target(setup, data: bytes) -> None:
+    """Fail closed for missing, inaccessible, unrelated or ambiguous DAV responses."""
+    client, state, _ = setup
+    connect(client)
+    state['browse_upstream'] = lambda req: httpx.Response(207, content=data)
+    response = client.get('/open?path=/doc', follow_redirects=False)
+    assert response.status_code == 502
+    assert 'location' not in response.headers
+
+
+def test_open_validates_session_account_and_path_before_dav(setup) -> None:
+    """Keep anonymous, unlinked and invalid path requests away from Nextcloud."""
+    client, state, _ = setup
+    connect(client)
+    before = len(state['requests'])
+    assert client.get('/open?path=/doc', headers={'Cookie': ''}).status_code == 401
+    assert client.get('/open?path=/doc', headers=BOB).status_code == 409
+    assert client.get('/open').status_code == 422
+    for path in ('/', '/../doc', '//other.example.test/doc'):
+        assert client.get('/open', params={'path': path}).status_code == 400
+    assert len(state['requests']) == before
+
+
 def test_connect_list_download_share_and_disconnect(setup):
     client, state, cfg = setup
     connect(client)
