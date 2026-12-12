@@ -3,6 +3,7 @@ WORKDIR /app
 ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
 ENV SOGO_INTERNAL_ORIGIN=http://127.0.0.1:20000
 ENV ATTACHMENT_DEBUG_NOTICE=0
+ENV UPLOAD_MAX_BYTES=104857600
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt && useradd --uid 10001 --create-home app
 COPY backend ./backend

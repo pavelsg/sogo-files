@@ -8,7 +8,8 @@ from collections.abc import AsyncIterator, Iterator
 from contextlib import asynccontextmanager
 from datetime import UTC, date, datetime, timedelta
 from enum import StrEnum
-from typing import Annotated, Literal, NotRequired, TypedDict
+from tempfile import TemporaryFile
+from typing import Annotated, BinaryIO, Literal, NotRequired, TypedDict
 from urllib.parse import SplitResult, quote, unquote, urlsplit
 from xml.etree.ElementTree import Element, ParseError
 
@@ -19,6 +20,7 @@ from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel, Field, SecretStr
 from starlette.concurrency import run_in_threadpool
+from starlette.requests import ClientDisconnect
 from starlette.types import ASGIApp, Receive, Scope, Send
 
 from backend.sogo_session import DEFAULT_INTERNAL_ORIGIN, active_mailbox, validate_internal_origin
@@ -50,6 +52,11 @@ MAX_METADATA = 8 * 1024 * 1024
 FILE_CHUNK_BYTES = 64 * 1024
 ATTACHMENT_BUFFER_BUDGET = 320 * 1024 * 1024
 ATTACHMENT_MAX_CONCURRENT = 8
+UPLOAD_LIMIT = 100 * 1024 * 1024
+UPLOAD_MAX_CONCURRENT = 4
+UPLOAD_TOO_LARGE = 'File exceeds the upload size limit'
+UPLOAD_OUTCOME_UNKNOWN = 'Nextcloud may have received the file. Refresh the folder before retrying.'
+FOLDER_OUTCOME_UNKNOWN = 'Nextcloud may have created the folder. Refresh the listing before retrying.'
 THUMBNAIL_ENDPOINT = '/index.php/core/preview.png'
 THUMBNAIL_LIMIT = 512 * 1024
 THUMBNAIL_MAX_CONCURRENT = 12
@@ -180,6 +187,45 @@ def encoded(names: list[str]) -> str:
 def canonical(path: str) -> str:
     """Return a validated absolute logical path without trailing slashes."""
     return '/' + '/'.join(parts(path))
+
+
+async def spool_upload(request: Request, file: BinaryIO, limit: int) -> int:
+    """Stage an unencoded request to disk before making any upstream write.
+
+    Args:
+        request: Authenticated binary upload request.
+        file: Temporary file owned by the caller.
+        limit: Maximum accepted bytes in the request body.
+
+    Returns:
+        The validated body length in bytes, with the file ready to read.
+    """
+    if (request.headers.get('content-type', '').lower() != 'application/octet-stream'
+            or request.headers.get('content-encoding', '').strip().lower() not in ('', 'identity')):
+        fail(415, 'Upload an unencoded binary file')
+
+    declared = request.headers.getlist('content-length')
+    expected = None
+    if declared:
+        if len(declared) != 1 or not re.fullmatch(r'[0-9]+', declared[0]):
+            fail(400, 'Invalid upload content length')
+        digits = declared[0].lstrip('0')
+        if len(digits) > len(str(limit)) or (expected := int(digits or '0')) > limit:
+            fail(413, UPLOAD_TOO_LARGE)
+
+    received = 0
+    async for chunk in request.stream():
+        received += len(chunk)
+        if received > limit:
+            fail(413, UPLOAD_TOO_LARGE)
+        if expected is not None and received > expected:
+            fail(400, 'Upload content length does not match the body')
+        if chunk:
+            await run_in_threadpool(file.write, chunk)
+    if expected is not None and received != expected:
+        fail(400, 'Upload content length does not match the body')
+    await run_in_threadpool(file.seek, 0)
+    return received
 
 
 def filter_report(tag_id: int | None = None) -> bytes:
@@ -475,11 +521,18 @@ class Share(BaseModel):
     password: SecretStr | None = None
 
 
+class NewFolder(BaseModel):
+    """Create one named directory inside an existing parent directory."""
+
+    parent: str = Field(max_length=4096)
+    name: str = Field(min_length=1, max_length=255)
+
+
 class FileCapacityMiddleware:
     """Reserve buffer capacity for each file operation through the response send."""
 
     def __init__(self, app: ASGIApp, *, max_attachments: int) -> None:
-        """Allocate separate capacity for thumbnails and attachments.
+        """Allocate separate capacity for each bounded transfer.
 
         Args:
             app: Downstream Files API application.
@@ -487,8 +540,9 @@ class FileCapacityMiddleware:
         """
         self.app = app
         self.operations = {
-            '/attachment': ('Attachment', threading.BoundedSemaphore(max_attachments)),
-            '/thumbnail': ('Thumbnail', threading.BoundedSemaphore(THUMBNAIL_MAX_CONCURRENT)),
+            ('GET', '/attachment'): ('Attachment', threading.BoundedSemaphore(max_attachments)),
+            ('GET', '/thumbnail'): ('Thumbnail', threading.BoundedSemaphore(THUMBNAIL_MAX_CONCURRENT)),
+            ('PUT', '/upload'): ('Upload', threading.BoundedSemaphore(UPLOAD_MAX_CONCURRENT)),
         }
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
@@ -499,14 +553,14 @@ class FileCapacityMiddleware:
             receive: Callback for receiving ASGI messages.
             send: Callback for sending ASGI messages.
         """
-        if scope['type'] != 'http' or scope['method'] != 'GET':
+        if scope['type'] != 'http':
             await self.app(scope, receive, send)
             return
         path = scope['path']
         root_path = scope.get('root_path', '').rstrip('/')
         if root_path and path.startswith(root_path + '/'):
             path = path.removeprefix(root_path)
-        operation = self.operations.get(path)
+        operation = self.operations.get((scope['method'], path))
         if operation is None:
             await self.app(scope, receive, send)
             return
@@ -549,6 +603,9 @@ def create_app(
     limit = int(cfg.get('ATTACHMENT_MAX_BYTES', 15 * 1024 * 1024))
     if not 0 < limit <= 100 * 1024 * 1024:
         raise ValueError('Attachment limit must be between 1 byte and 100 MiB')
+    upload_limit = int(cfg.get('UPLOAD_MAX_BYTES', UPLOAD_LIMIT))
+    if not 0 < upload_limit <= UPLOAD_LIMIT:
+        raise ValueError('Upload limit must be between 1 byte and 100 MiB')
     attachment_debug_notice = cfg.get('ATTACHMENT_DEBUG_NOTICE') == '1'
 
     @asynccontextmanager
@@ -664,6 +721,7 @@ def create_app(
             'account': cred.uid if cred else None,
             'attachmentMaxBytes': limit,
             'attachmentDebugNotice': attachment_debug_notice,
+            'uploadMaxBytes': upload_limit,
         }
 
     @app.post('/connect')
@@ -848,6 +906,72 @@ def create_app(
         _, content = request('REPORT', root(cred), cred, expected=(207,), headers=XML_HEADERS,
                              content=filter_report(int(tag) if tag is not None else None))
         return {'path': path, 'items': sorted_items(parse_search_results(content, root(cred)))}
+
+    def check_creation(
+        response: httpx.Response, *, name_conflicts: tuple[int, ...], unknown: str,
+    ) -> None:
+        """Report DAV creation failures without exposing the upstream body."""
+        status = response.status_code
+        if status in name_conflicts:
+            fail(409, 'A file or folder with that name already exists')
+        if status == 409:
+            fail(409, 'The destination folder is unavailable')
+        if status == 507:
+            fail(507, 'Nextcloud does not have enough storage')
+        if status == 423:
+            fail(423, 'The destination is locked in Nextcloud. Try again shortly.')
+        if status >= 500 or (200 <= status < 300 and status != 201):
+            fail(502, unknown)
+        check(response, (201,))
+
+    @app.post('/folders', status_code=201)
+    def create_folder(folder: NewFolder, user: str = Depends(identity)) -> dict[str, str]:
+        """Create a single directory without changing existing items."""
+        name = folder.name
+        if not name.strip() or '/' in name or parts('/' + name) != [name]:
+            fail(400, 'Enter a single folder name')
+        path = canonical(folder.parent).rstrip('/') + '/' + name
+        cred = account(user)
+        try:
+            with client(cred) as c, c.stream('MKCOL', dav_url(cred, path)) as response:
+                if response.status_code == 400:
+                    fail(400, 'Nextcloud rejected the folder name')
+                check_creation(response, name_conflicts=(405, 412), unknown=FOLDER_OUTCOME_UNKNOWN)
+        except httpx.HTTPError:
+            fail(502, FOLDER_OUTCOME_UNKNOWN)
+        return {'path': path}
+
+    def create_file(cred: Credential, path: str, file: BinaryIO, length: int) -> None:
+        """Send a create-only WebDAV PUT for the validated file and destination."""
+        headers = {
+            'Content-Type': 'application/octet-stream',
+            'Content-Length': str(length),
+            'If-None-Match': '*',
+        }
+        try:
+            with client(cred) as c, c.stream(
+                'PUT', dav_url(cred, path), headers=headers,
+                content=iter(lambda: file.read(FILE_CHUNK_BYTES), b''),
+            ) as response:
+                check_creation(response, name_conflicts=(412,), unknown=UPLOAD_OUTCOME_UNKNOWN)
+        except httpx.HTTPError:
+            fail(502, UPLOAD_OUTCOME_UNKNOWN)
+
+    @app.put('/upload', status_code=201)
+    async def upload(request: Request, path: str, user: str = Depends(identity)) -> dict[str, str]:
+        """Create a new file inside the linked account's existing file tree."""
+        if not parts(path) or path.endswith('/'):
+            fail(400, 'Select a destination filename')
+        cred = await run_in_threadpool(account, user)
+        try:
+            with TemporaryFile() as file:
+                length = await spool_upload(request, file, upload_limit)
+                await run_in_threadpool(create_file, cred, path, file, length)
+        except ClientDisconnect:
+            fail(400, 'The upload was interrupted')
+        except OSError:
+            fail(503, 'Temporary upload storage is unavailable')
+        return {'path': path}
 
     def open_file(path, user):
         names = parts(path)

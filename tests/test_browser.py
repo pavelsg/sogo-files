@@ -24,6 +24,9 @@ HTML = '''<!doctype html><html><head><meta charset="utf-8"><title>SOGo fixture</
 md-sidenav.md-sidenav-left > md-toolbar { background-color: rgb(70, 127, 134); color: rgb(240, 244, 244); }
 md-sidenav.md-sidenav-left > md-content { background-color: rgb(215, 218, 223); color: rgb(35, 40, 46); }
 md-sidenav.md-sidenav-left md-list-item.sg-selected { background-color: rgb(249, 251, 253); }
+md-dialog-actions .md-button { background-color: transparent; }
+md-dialog-actions .md-button:not([disabled]):hover { background-color: rgba(158, 158, 158, 0.2); }
+md-dialog-actions .md-button.md-icon-button:not([disabled]):hover { background-color: transparent; }
 </style></head><body>
 <md-toolbar class="fixture-toolbar"><div class="sg-toolbar-group-last">
 <a href="/Mail" class="md-icon-button" aria-label="Mail" disabled="disabled" tabindex="-1"><md-icon>email</md-icon></a>
@@ -288,7 +291,8 @@ def sidebar_page():
         if fulfill_host(route, request.path):
             return
         if request.path == '/SOGo/files-api/status':
-            route.fulfill(json={'connected': True, 'account': 'alice', 'attachmentMaxBytes': 1024})
+            route.fulfill(json={'connected': True, 'account': 'alice', 'attachmentMaxBytes': 1024,
+                                'uploadMaxBytes': 100})
             return
         if request.path != '/SOGo/files-api/list':
             route.fulfill(status=404, json={'detail': 'Unknown endpoint'})
@@ -584,6 +588,517 @@ def test_files_share_dialog_restores_listing_and_focus(sidebar_page, gallery):
     playwright.expect(listing.get_by_text('root.txt', exact=True)).to_be_visible()
     assert queries == [(None, '/', None)]
     assert requests == []
+
+
+def test_write_controls_require_a_folder_in_the_files_workspace(sidebar_page):
+    """Offer folder creation and upload only in a real workspace folder."""
+    page, _ = sidebar_page
+    page.goto(BASE + '/Mail')
+    files_tab = page.get_by_role('button', name='Files', exact=True)
+    files_tab.click()
+    files = page.get_by_role('region', name='Nextcloud files')
+    upload = files.get_by_role('button', name='Upload files', exact=True)
+    new_folder = files.get_by_role('button', name='New folder', exact=True)
+    playwright.expect(upload).to_be_enabled()
+    playwright.expect(new_folder).to_be_enabled()
+    with page.expect_file_chooser() as chooser:
+        upload.click()
+    assert chooser.value.is_multiple()
+    # Dismiss the chooser without creating a file.
+    chooser.value.set_files([])
+
+    views = files.get_by_role('navigation', name='Files views')
+    views.get_by_role('button', name='Recent', exact=True).click()
+    playwright.expect(files.get_by_role('table').get_by_text('recent.txt', exact=True)).to_be_visible()
+    playwright.expect(upload).to_have_count(0)
+    playwright.expect(new_folder).to_have_count(0)
+    views.get_by_role('button', name='Personal files', exact=True).click()
+    playwright.expect(upload).to_be_enabled()
+    playwright.expect(new_folder).to_be_enabled()
+    files_tab.click()
+
+    draft = page.locator('#mailEditor')
+    draft.evaluate("draft => { draft.style.display = 'block'; }")
+    draft.get_by_role('button', name='Attach from Files').click()
+    picker = draft.get_by_role('dialog', name='Attach from Nextcloud')
+    playwright.expect(picker.get_by_role('table').get_by_text('root.txt', exact=True)).to_be_visible()
+    playwright.expect(picker.get_by_role('button', name='Upload files', exact=True)).to_have_count(0)
+    playwright.expect(picker.get_by_role('button', name='New folder', exact=True)).to_have_count(0)
+    playwright.expect(picker.locator('input[type="file"]')).to_have_count(0)
+
+
+NATIVE_ATTACHMENT_ROOT = '/SOGo/so/alice%40sogo.test/Mail/0/folderINBOX/42'
+NATIVE_ATTACHMENT = NATIVE_ATTACHMENT_ROOT + '/2/asAttachment/receipt.pdf'
+UNNAMED_ATTACHMENT = NATIVE_ATTACHMENT_ROOT + '/6/asAttachment/Untitled-6'
+
+
+def mount_received_attachment_cards(page: 'playwright.Page') -> 'playwright.Locator':
+    """Render the native SOGo card structure and an imitation in email HTML."""
+    page.goto(BASE + '/Mail')
+    viewer = page.locator('main')
+    viewer.evaluate("""(viewer, {root, unnamed}) => {
+      function part(kind, filename, href) {
+        return `<div class="mailer_mailcontent msg-attachment-${kind}">
+          <div class="md-flex sg-mail-part" sg-compile="part.content">
+            <md-card><md-card-content>
+              <p class="md-caption" title="${filename}">${filename}</p>
+            </md-card-content>
+            <md-dialog-actions>
+              <div class="md-flex sg-attachment-size">7 B</div>
+              <a class="md-button sg-icon-button" href="${href}" aria-label="Download">
+                <md-icon>file_download</md-icon>
+              </a>
+            </md-dialog-actions></md-card>
+          </div></div>`;
+      }
+      viewer.innerHTML = `<div class="msg-body"><div layout="row">
+        ${part('link', 'receipt.pdf', root + '/2/asAttachment/receipt.pdf')}
+        ${part('image', 'photo.jpg', root + '/3/asAttachment/photo.jpg')}
+        ${part('link', 'untitled-6', unnamed)}
+        ${part('link', 'external.pdf', 'https://other.invalid' + root + '/4/asAttachment/external.pdf')}
+        <div class="mailer_mailcontent msg-attachment-other">
+          <div class="md-flex sg-mail-part" ng-bind-html="part.content">
+            <div class="msg-body"><div layout="row">
+              ${part('link', 'spoofed.pdf', root + '/5/asAttachment/spoofed.pdf')}
+            </div></div>
+          </div>
+        </div>
+      </div></div>`;
+    }""", {'root': NATIVE_ATTACHMENT_ROOT, 'unnamed': UNNAMED_ATTACHMENT})
+    return viewer
+
+
+def attachment_card(viewer: 'playwright.Locator', filename: str) -> 'playwright.Locator':
+    """Find a card by its native filename caption."""
+    return viewer.locator('md-card').filter(has=viewer.page.get_by_text(filename, exact=True))
+
+
+def test_received_attachment_adds_one_icon_only_control_and_cancels_without_download(sidebar_page):
+    """Enhance each native file card without touching email HTML or external links."""
+    page, _ = sidebar_page
+    reads = []
+
+    def record_unexpected_download(route: 'playwright.Route') -> None:
+        """Record any attachment fetched before the user confirms a destination."""
+        reads.append(route.request)
+        route.abort()
+
+    page.route(BASE + NATIVE_ATTACHMENT, record_unexpected_download)
+    viewer = mount_received_attachment_cards(page)
+    for filename in ('receipt.pdf', 'photo.jpg'):
+        card = attachment_card(viewer, filename)
+        save = card.get_by_role('button', name='Save to Nextcloud', exact=True)
+        playwright.expect(save).to_have_count(1)
+        playwright.expect(save).to_have_text('')
+        playwright.expect(save.locator('svg')).to_have_count(1)
+        assert save.evaluate("button => button.previousElementSibling.getAttribute('aria-label')") == 'Download'
+    for filename in ('external.pdf', 'spoofed.pdf'):
+        playwright.expect(attachment_card(viewer, filename).get_by_role(
+            'button', name='Save to Nextcloud', exact=True
+        )).to_have_count(0)
+
+    save = attachment_card(viewer, 'receipt.pdf').get_by_role('button', name='Save to Nextcloud', exact=True)
+    save.click()
+    picker = page.get_by_role('dialog', name='Save to Nextcloud', exact=True)
+    playwright.expect(picker.get_by_role('button', name='Documents', exact=True)).to_be_visible()
+    playwright.expect(picker.get_by_text('root.txt', exact=True)).to_have_count(0)
+    assert picker.evaluate("dialog => dialog.matches(':modal')")
+    page.keyboard.press('Escape')
+    playwright.expect(picker).to_be_hidden()
+    playwright.expect(save).to_be_focused()
+    playwright.expect(save).to_have_count(1)
+    assert reads == []
+
+
+def test_save_attachment_icon_inherits_native_hover(sidebar_page):
+    """Keep the same hover highlight as the native Download button."""
+    page, _ = sidebar_page
+    card = attachment_card(mount_received_attachment_cards(page), 'receipt.pdf')
+    download = card.get_by_role('link', name='Download', exact=True)
+    save = card.get_by_role('button', name='Save to Nextcloud', exact=True)
+    for action in (download, save):
+        action.hover()
+        playwright.expect(action).to_have_css('background-color', 'rgba(158, 158, 158, 0.2)')
+    page.mouse.move(0, 0)
+    playwright.expect(save).to_have_css('background-color', 'rgba(0, 0, 0, 0)')
+
+
+def test_dismissing_save_picker_aborts_pending_attachment_fetch(sidebar_page):
+    """Cancel the mail read when the user leaves the picker before upload starts."""
+    page, _ = sidebar_page
+    reads = []
+    writes = []
+
+    def record_unexpected_upload(route: 'playwright.Route') -> None:
+        """Record any attempted write following picker dismissal."""
+        writes.append(route.request)
+        route.abort()
+
+    page.route(BASE + NATIVE_ATTACHMENT, reads.append)
+    page.route(re.compile(re.escape(BASE + '/SOGo/files-api/upload?')), record_unexpected_upload)
+    viewer = mount_received_attachment_cards(page)
+    icon = attachment_card(viewer, 'receipt.pdf').get_by_role('button', name='Save to Nextcloud', exact=True)
+    icon.click()
+    picker = page.get_by_role('dialog', name='Save to Nextcloud', exact=True)
+    with page.expect_request(BASE + NATIVE_ATTACHMENT):
+        picker.get_by_role('button', name='Save here', exact=True).click()
+    with page.expect_event('requestfailed', predicate=lambda request: request.url == BASE + NATIVE_ATTACHMENT):
+        page.keyboard.press('Escape')
+    playwright.expect(picker).to_be_hidden()
+    playwright.expect(icon).to_be_focused()
+    assert len(reads) == 1
+    assert writes == []
+
+
+def test_save_received_attachment_in_new_nextcloud_folder(sidebar_page):
+    """Create and navigate to a destination before copying exact attachment bytes."""
+    page, _ = sidebar_page
+    parent = '/Documents'
+    name = 'Receipts & café'
+    destination = f'{parent}/{name}'
+    payload = b'\x00\xff\r\nPDF'
+    requests = []
+    created = []
+
+    def create_folder(route: 'playwright.Route') -> None:
+        """Validate the folder request and update the Nextcloud fixture."""
+        assert route.request.method == 'POST'
+        assert route.request.headers['x-sogo-files'] == '1'
+        assert route.request.post_data_json == {'parent': parent, 'name': name}
+        created.append(listing_item(destination, directory=True))
+        route.fulfill(status=201, json={'path': destination})
+
+    def list_folders(route: 'playwright.Route') -> None:
+        """Expose the newly created child in the refreshed folder listing."""
+        path, = parse_qs(urlsplit(route.request.url).query)['path']
+        if path == parent:
+            route.fulfill(json={'path': parent, 'items': [listing_item(f'{parent}/notes.txt'), *created]})
+        elif path == destination and created:
+            route.fulfill(json={'path': destination, 'items': []})
+        else:
+            route.fallback()
+
+    def read_attachment(route: 'playwright.Route') -> None:
+        """Return the bytes from the original authenticated download link."""
+        requests.append(('GET', route.request.method))
+        route.fulfill(body=payload, content_type='application/pdf',
+                      headers={'Content-Disposition': 'attachment; filename="receipt.pdf"'})
+
+    def upload_attachment(route: 'playwright.Route') -> None:
+        """Record the exact bytes and destination of the Files API upload."""
+        request = route.request
+        assert request.method == 'PUT'
+        assert request.headers['x-sogo-files'] == '1'
+        assert request.headers['content-type'] == 'application/octet-stream'
+        path, = parse_qs(urlsplit(request.url).query)['path']
+        requests.append((path, request.post_data_buffer))
+        route.fulfill(status=201, json={'path': path})
+
+    page.route(BASE + '/SOGo/files-api/folders', create_folder)
+    page.route(re.compile(re.escape(BASE + '/SOGo/files-api/list?')), list_folders)
+    page.route(BASE + NATIVE_ATTACHMENT, read_attachment)
+    page.route(re.compile(re.escape(BASE + '/SOGo/files-api/upload?')), upload_attachment)
+    viewer = mount_received_attachment_cards(page)
+    icon = attachment_card(viewer, 'receipt.pdf').get_by_role('button', name='Save to Nextcloud', exact=True)
+    icon.click()
+    picker = page.get_by_role('dialog', name='Save to Nextcloud', exact=True)
+    picker.get_by_role('button', name='Documents', exact=True).click()
+    picker.get_by_role('button', name='New folder', exact=True).click()
+    form = page.get_by_role('dialog', name='New folder', exact=True)
+    form.get_by_label('Folder name').fill(name)
+    form.get_by_role('button', name='Create folder', exact=True).click()
+    playwright.expect(form).to_be_hidden()
+    picker.get_by_role('button', name=name, exact=True).click()
+    playwright.expect(picker.get_by_role('navigation', name='File path')).to_contain_text(name)
+    assert requests == []
+    picker.get_by_role('button', name='Save here', exact=True).click()
+    feedback = picker.get_by_role('status').filter(has_text='Saved')
+    playwright.expect(feedback).to_contain_text('receipt.pdf')
+    playwright.expect(feedback).to_contain_text(destination)
+    assert requests == [('GET', 'GET'), (f'{destination}/receipt.pdf', payload)]
+
+
+def test_save_received_attachment_without_a_mime_filename(sidebar_page):
+    """Keep SOGo's display name for an unnamed binary part missing disposition."""
+    page, _ = sidebar_page
+    body = b'\x00unnamed\xff'
+    writes = []
+
+    def upload_attachment(route: 'playwright.Route') -> None:
+        """Check that the fallback display name and original bytes reach Nextcloud."""
+        request = route.request
+        path, = parse_qs(urlsplit(request.url).query)['path']
+        writes.append((path, request.post_data_buffer))
+        route.fulfill(status=201, json={'path': path})
+
+    page.route(BASE + UNNAMED_ATTACHMENT, lambda route: route.fulfill(
+        body=body, content_type='application/octet-stream',
+    ))
+    page.route(re.compile(re.escape(BASE + '/SOGo/files-api/upload?')), upload_attachment)
+    viewer = mount_received_attachment_cards(page)
+    attachment_card(viewer, 'untitled-6').get_by_role('button', name='Save to Nextcloud', exact=True).click()
+    picker = page.get_by_role('dialog', name='Save to Nextcloud', exact=True)
+    picker.get_by_role('button', name='Save here', exact=True).click()
+    playwright.expect(picker.get_by_role('status').filter(has_text='Saved')).to_contain_text('untitled-6')
+    assert writes == [('/untitled-6', body)]
+
+
+@pytest.mark.parametrize(('scenario', 'expected'), [
+    ('oversize', r'(limit|too large)'),
+    ('unexpected-html', r'(attachment|download)'),
+    ('name-conflict', 'A file or folder with that name already exists'),
+])
+def test_save_received_attachment_reports_errors_in_the_destination_picker(sidebar_page, scenario, expected):
+    """Avoid forwarding invalid bytes and leave a failed destination actionable."""
+    page, _ = sidebar_page
+    writes = []
+
+    def read_attachment(route: 'playwright.Route') -> None:
+        """Simulate a genuine attachment or an unexpected SOGo login response."""
+        if scenario == 'unexpected-html':
+            route.fulfill(body='<html>Sign in</html>', content_type='text/html')
+            return
+        body = b'x' * 101 if scenario == 'oversize' else b'attachment'
+        route.fulfill(body=body, content_type='application/pdf',
+                      headers={'Content-Disposition': 'attachment; filename="receipt.pdf"'})
+
+    def reject_upload(route: 'playwright.Route') -> None:
+        """Reject a filename that already exists in the destination."""
+        writes.append(route.request.method)
+        route.fulfill(status=409, json={'detail': 'A file or folder with that name already exists'})
+
+    page.route(BASE + NATIVE_ATTACHMENT, read_attachment)
+    page.route(re.compile(re.escape(BASE + '/SOGo/files-api/upload?')), reject_upload)
+    viewer = mount_received_attachment_cards(page)
+    attachment_card(viewer, 'receipt.pdf').get_by_role('button', name='Save to Nextcloud', exact=True).click()
+    picker = page.get_by_role('dialog', name='Save to Nextcloud', exact=True)
+    save_here = picker.get_by_role('button', name='Save here', exact=True)
+    save_here.click()
+    playwright.expect(save_here).to_be_enabled()
+    message = re.compile(expected, re.IGNORECASE)
+    playwright.expect(picker.get_by_role('status').filter(has_text=message)).to_be_visible()
+    playwright.expect(picker).to_be_visible()
+    assert writes == (['PUT'] if scenario == 'name-conflict' else [])
+
+
+@pytest.mark.parametrize('gallery', [False, True], ids=['list', 'gallery'])
+def test_create_folder_and_upload_inside_it(sidebar_page, gallery):
+    """Create a named child, preserve the current layout, then upload to it."""
+    page, _ = sidebar_page
+    name = 'Photos & café'
+    parent = '/Documents'
+    child = f'{parent}/{name}'
+    uploaded_path = f'{child}/receipt.txt'
+    folders = []
+    files = []
+
+    def create_folder(route: 'playwright.Route') -> None:
+        """Check the authenticated workspace request and expose the new folder."""
+        request = route.request
+        assert request.method == 'POST'
+        assert request.headers['x-sogo-files'] == '1'
+        assert request.post_data_json == {'parent': parent, 'name': name}
+        folders.append(listing_item(child, directory=True))
+        route.fulfill(status=201, json={'path': child})
+
+    def upload_file(route: 'playwright.Route') -> None:
+        """Record the selected file once its new parent exists."""
+        request = route.request
+        assert folders and request.method == 'PUT'
+        assert parse_qs(urlsplit(request.url).query) == {'path': [uploaded_path]}
+        assert request.post_data_buffer == b'receipt'
+        files.append(listing_item(uploaded_path))
+        route.fulfill(status=201, json={'path': uploaded_path})
+
+    def serve_listing(route: 'playwright.Route') -> None:
+        """Show the fixture's parent and child collections after each write."""
+        query = parse_qs(urlsplit(route.request.url).query)
+        if query == {'path': [parent]}:
+            route.fulfill(json={'path': parent, 'items': [listing_item(f'{parent}/notes.txt'), *folders]})
+        elif query == {'path': [child]} and folders:
+            route.fulfill(json={'path': child, 'items': files})
+        else:
+            route.fallback()
+
+    page.route(BASE + '/SOGo/files-api/folders', create_folder)
+    page.route(re.compile(re.escape(BASE + '/SOGo/files-api/upload?')), upload_file)
+    page.route(re.compile(re.escape(BASE + '/SOGo/files-api/list?')), serve_listing)
+    page.goto(BASE + '/Mail')
+    page.get_by_role('button', name='Files', exact=True).click()
+    workspace = page.get_by_role('region', name='Nextcloud files')
+    views = workspace.get_by_role('navigation', name='Files views')
+    if gallery:
+        views.get_by_role('button', name='Folder tree', exact=True).click()
+        views.get_by_role('button', name='Expand Documents', exact=True).click()
+        playwright.expect(views.get_by_text('No subfolders.', exact=True)).to_be_visible()
+        views.get_by_role('button', name='Documents', exact=True).click()
+        workspace.get_by_role('button', name='Gallery view').click()
+    else:
+        workspace.get_by_role('table').get_by_role('button', name='Documents', exact=True).click()
+    listing = workspace.get_by_role('list', name='Files gallery') if gallery else workspace.get_by_role('table')
+    trigger = workspace.get_by_role('button', name='New folder', exact=True)
+    trigger.click()
+    dialog = page.get_by_role('dialog', name='New folder', exact=True)
+    field = dialog.get_by_label('Folder name')
+    playwright.expect(field).to_be_focused()
+    field.fill(name)
+    field.press('Enter')
+
+    playwright.expect(dialog).to_be_hidden()
+    new_folder = listing.get_by_role('button', name=name, exact=True)
+    playwright.expect(new_folder).to_be_visible()
+    playwright.expect(trigger).to_be_focused()
+    if gallery:
+        playwright.expect(views.get_by_role('button', name='Collapse Documents', exact=True)).to_have_attribute(
+            'aria-expanded', 'true'
+        )
+        playwright.expect(views.get_by_role('button', name=name, exact=True)).to_be_visible()
+    assert len(folders) == 1
+    if gallery:
+        # The centered Share link control covers the middle of hovered cards.
+        new_folder.get_by_text(name, exact=True).click()
+    else:
+        new_folder.click()
+    playwright.expect(workspace.get_by_text('This folder is empty.', exact=True)).to_be_visible()
+    with page.expect_file_chooser() as picker:
+        workspace.get_by_role('button', name='Upload files', exact=True).click()
+    picker.value.set_files({'name': 'receipt.txt', 'mimeType': 'text/plain', 'buffer': b'receipt'})
+    playwright.expect(listing.get_by_text('receipt.txt', exact=True)).to_be_visible()
+    assert len(files) == 1
+
+
+def test_new_folder_dialog_validates_names_and_preserves_input_on_conflict(sidebar_page):
+    """Reject paths locally, retain an editable conflicting name, and restore focus."""
+    page, _ = sidebar_page
+    attempts = []
+    conflict = 'A file or folder with that name already exists.'
+
+    def duplicate_folder(route: 'playwright.Route') -> None:
+        """Return a conflict for the only valid submitted name."""
+        attempts.append(route.request.post_data_json)
+        route.fulfill(status=409, json={'detail': conflict})
+
+    page.route(BASE + '/SOGo/files-api/folders', duplicate_folder)
+    page.goto(BASE + '/Mail')
+    page.get_by_role('button', name='Files', exact=True).click()
+    workspace = page.get_by_role('region', name='Nextcloud files')
+    trigger = workspace.get_by_role('button', name='New folder', exact=True)
+    trigger.click()
+    dialog = page.get_by_role('dialog', name='New folder', exact=True)
+    field = dialog.get_by_label('Folder name')
+    submit = dialog.get_by_role('button', name='Create folder', exact=True)
+    for bad_name in ('child/grandchild', '..', '   '):
+        field.fill(bad_name)
+        field.press('Enter')
+        playwright.expect(dialog).to_be_visible()
+        assert attempts == []
+
+    field.fill('Documents')
+    submit.click()
+    playwright.expect(dialog.get_by_role('status')).to_contain_text(conflict)
+    playwright.expect(field).to_have_value('Documents')
+    playwright.expect(submit).to_be_enabled()
+    dialog.get_by_role('button', name='Cancel', exact=True).click()
+    playwright.expect(dialog).to_be_hidden()
+    playwright.expect(trigger).to_be_focused()
+    trigger.click()
+    playwright.expect(field).to_be_focused()
+    field.press('Escape')
+    playwright.expect(dialog).to_be_hidden()
+    playwright.expect(trigger).to_be_focused()
+    playwright.expect(workspace.get_by_role('table').get_by_text('root.txt', exact=True)).to_be_visible()
+    assert attempts == [{'parent': '/', 'name': 'Documents'}]
+
+
+@pytest.mark.parametrize('gallery', [False, True], ids=['list', 'gallery'])
+def test_upload_batch_refreshes_the_folder_and_reports_failed_files(sidebar_page, gallery):
+    """Send file bytes and report the failed items while keeping the selected layout."""
+    page, _ = sidebar_page
+    uploads = []
+    uploaded = []
+    folder_reads = []
+    conflict = 'A file or folder with that name already exists.'
+    names = ('new & café.bin', 'notes.txt', 'empty.txt', 'too big.txt')
+
+    def serve_upload(route: 'playwright.Route') -> None:
+        """Record each body and reject a name already present in the folder."""
+        request = route.request
+        assert request.method == 'PUT'
+        assert request.headers['content-type'] == 'application/octet-stream'
+        assert request.headers['x-sogo-files'] == '1'
+        path, = parse_qs(urlsplit(request.url).query)['path']
+        uploads.append((path, request.post_data_buffer or b''))
+        if path == '/Documents/notes.txt':
+            route.fulfill(status=409, json={'detail': conflict})
+        else:
+            uploaded.append(listing_item(path))
+            route.fulfill(status=201, json={'path': path})
+
+    def serve_folder(route: 'playwright.Route') -> None:
+        """Reflect completed writes when the browser reloads this folder."""
+        query = parse_qs(urlsplit(route.request.url).query)
+        if query != {'path': ['/Documents']}:
+            route.fallback()
+            return
+        folder_reads.append(len(uploaded))
+        route.fulfill(json={'path': '/Documents', 'items': [listing_item('/Documents/notes.txt'), *uploaded]})
+
+    page.route(re.compile(re.escape(BASE + '/SOGo/files-api/upload?')), serve_upload)
+    page.route(re.compile(re.escape(BASE + '/SOGo/files-api/list?')), serve_folder)
+    page.goto(BASE + '/Mail')
+    page.get_by_role('button', name='Files', exact=True).click()
+    files = page.get_by_role('region', name='Nextcloud files')
+    files.get_by_role('table').get_by_role('button', name='Documents', exact=True).click()
+    if gallery:
+        files.get_by_role('button', name='Gallery view').click()
+    listing = files.get_by_role('list', name='Files gallery') if gallery else files.get_by_role('table')
+    upload = files.get_by_role('button', name='Upload files', exact=True)
+    playwright.expect(listing.get_by_text('notes.txt', exact=True)).to_be_visible()
+    with page.expect_file_chooser() as chooser:
+        upload.click()
+    chooser.value.set_files([
+        {'name': name, 'mimeType': 'text/plain', 'buffer': body}
+        for name, body in zip(names, (b'\x00\xff\r\n', b'duplicate', b'', b'X' * 101), strict=True)
+    ])
+
+    playwright.expect(listing.get_by_text(names[0], exact=True)).to_be_visible()
+    playwright.expect(listing.get_by_text(names[2], exact=True)).to_be_visible()
+    status = files.get_by_role('status').filter(has_text=conflict)
+    playwright.expect(status).to_contain_text('Uploaded 2 of 4 to /Documents.')
+    playwright.expect(status).to_contain_text(names[1])
+    playwright.expect(status).to_contain_text(names[3])
+    playwright.expect(upload).to_be_enabled()
+    assert folder_reads == [0, 2]
+    assert uploads == [('/Documents/new & café.bin', b'\x00\xff\r\n'),
+                       ('/Documents/notes.txt', b'duplicate'), ('/Documents/empty.txt', b'')]
+
+
+def test_upload_completion_keeps_a_newly_selected_folder(sidebar_page):
+    """Keep the new folder on screen when a write to the original folder finishes."""
+    page, queries = sidebar_page
+    pending = []
+    upload_endpoint = re.compile(re.escape(BASE + '/SOGo/files-api/upload?'))
+    page.route(upload_endpoint, pending.append)
+    page.goto(BASE + '/Mail')
+    page.get_by_role('button', name='Files', exact=True).click()
+    files = page.get_by_role('region', name='Nextcloud files')
+    table = files.get_by_role('table')
+    upload = files.get_by_role('button', name='Upload files', exact=True)
+    playwright.expect(table.get_by_text('root.txt', exact=True)).to_be_visible()
+    with page.expect_file_chooser() as chooser:
+        upload.click()
+    with page.expect_request(upload_endpoint):
+        chooser.value.set_files({'name': 'slow.txt', 'mimeType': 'text/plain', 'buffer': b'slow'})
+    playwright.expect(upload).to_be_disabled()
+    table.get_by_role('button', name='Documents', exact=True).click()
+    playwright.expect(table.get_by_text('notes.txt', exact=True)).to_be_visible()
+    assert parse_qs(urlsplit(pending[0].request.url).query)['path'] == ['/slow.txt']
+
+    pending[0].fulfill(status=201, json={'path': '/slow.txt'})
+    playwright.expect(upload).to_be_enabled()
+    playwright.expect(table.get_by_text('notes.txt', exact=True)).to_be_visible()
+    playwright.expect(table.get_by_text('root.txt', exact=True)).to_have_count(0)
+    assert queries == [(None, '/', None), (None, '/Documents', None)]
 
 
 def open_picker_share_dialog(picker: 'playwright.Locator', name: str) -> 'playwright.Locator':

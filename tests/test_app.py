@@ -21,6 +21,7 @@ ALICE = {'Cookie': '0xHIGHFLYxSOGo=alice-session'}
 ALICE_OTHER = {'Cookie': '0xHIGHFLYxSOGo=other-alice-session'}
 BOB = {'Cookie': '0xHIGHFLYxSOGo=bob-session'}
 ORIGIN_HEADERS = {'Origin': 'https://mail.example.test', 'X-Sogo-Files': '1'}
+UPLOAD_HEADERS = {'Content-Type': 'application/octet-stream'}
 
 
 NC = 'https://cloud.example.test/nextcloud'
@@ -141,7 +142,8 @@ def setup(monkeypatch, request):
 
     config = dict(NEXTCLOUD_URL=NC, PUBLIC_ORIGIN=ORIGIN, MYSQL_DSN=DSN or 'fixture',
                   CREDENTIAL_KEY=Fernet.generate_key().decode(),
-                  ATTACHMENT_MAX_BYTES=str(getattr(request, 'param', 10)))
+                  ATTACHMENT_MAX_BYTES=str(getattr(request, 'param', 10)),
+                  UPLOAD_MAX_BYTES='10')
     app = create_app(config, httpx.MockTransport(upstream), sogo_transport=httpx.MockTransport(sogo))
     with TestClient(app, headers={**ALICE, **ORIGIN_HEADERS}) as client:
         try:
@@ -525,6 +527,342 @@ def test_attachment_size_and_redirect(setup):
     assert all(r.url.host == 'cloud.example.test' for r in state['requests'])
 
 
+@pytest.mark.parametrize(('parent', 'encoded_parent'), [
+    ('/', b''),
+    ('/Docs & notes', b'Docs%20%26%20notes/'),
+])
+def test_create_folder_uses_linked_dav_root_and_encodes_name(setup, parent, encoded_parent):
+    """Create one directory in the linked account's existing parent folder."""
+    client, state, _ = setup
+    connect(client)
+    state['browse_upstream'] = lambda _request: httpx.Response(201)
+    name = '資料 & %2e #1'
+    response = client.post('/folders', json={'parent': parent, 'name': name})
+
+    assert response.status_code == 201
+    assert response.json() == {'path': f"{parent.rstrip('/')}/{name}"}
+    request = state['requests'][-1]
+    assert request.method == 'MKCOL'
+    assert request.url.host == 'cloud.example.test'
+    assert request.url.raw_path == (
+        ROOT.encode() + encoded_parent + b'%E8%B3%87%E6%96%99%20%26%20%252e%20%231'
+    )
+    assert request.content == b''
+    assert not {'cookie', 'origin'}.intersection(request.headers)
+
+
+def test_created_folder_is_listed_and_accepts_uploads(setup):
+    """Browse into the newly created child and upload a file to its exact path."""
+    client, state, _ = setup
+    connect(client)
+    parent = ROOT + 'Docs/'
+    child = parent + 'Child/'
+    folders = {parent}
+    files = {}
+
+    def dav(request: httpx.Request) -> httpx.Response:
+        """Track created collections and their uploaded contents."""
+        target = request.url.path
+        if request.method == 'MKCOL':
+            assert target + '/' == child
+            folders.add(child)
+            return httpx.Response(201)
+        if request.method == 'PROPFIND' and target in folders:
+            subfolders = [path for path in sorted(folders) if path != target and path.startswith(target)]
+            items = [xml_entry(path, True) for path in [target, *subfolders]]
+            items.extend(xml_entry(path, size=str(len(data))) for path, data in files.items() if path.startswith(target))
+            return httpx.Response(207, content=listing(*items))
+        if request.method == 'PUT' and target.rsplit('/', 1)[0] + '/' in folders:
+            files[target] = request.content
+            return httpx.Response(201)
+        return httpx.Response(404)
+
+    state['browse_upstream'] = dav
+    assert client.post('/folders', json={'parent': '/Docs', 'name': 'Child'}).status_code == 201
+    items = client.get('/list', params={'path': '/Docs'}).json()['items']
+    assert [(item['path'], item['type']) for item in items] == [('/Docs/Child', 'directory')]
+    response = client.put(
+        '/upload', params={'path': '/Docs/Child/new.txt'}, headers=UPLOAD_HEADERS, content=b'data',
+    )
+    assert response.status_code == 201
+    items = client.get('/list', params={'path': '/Docs/Child'}).json()['items']
+    assert [(item['path'], item['size']) for item in items] == [('/Docs/Child/new.txt', 4)]
+    assert files == {child + 'new.txt': b'data'}
+
+
+@pytest.mark.parametrize(('headers', 'status'), [
+    ({'Cookie': ''}, 401),
+    (BOB, 409),
+    ({'Origin': 'https://other.example.test'}, 403),
+    ({'X-Sogo-Files': ''}, 403),
+    ({'Sec-Fetch-Site': 'cross-site'}, 403),
+])
+def test_create_folder_requires_linked_mailbox_and_write_request_policy(setup, headers, status):
+    """Keep directory changes scoped to the active linked SOGo mailbox."""
+    client, state, _ = setup
+    connect(client)
+    before = len(state['requests'])
+    response = client.post('/folders', json={'parent': '/', 'name': 'Child'}, headers=headers)
+    assert response.status_code == status
+    assert len(state['requests']) == before
+
+
+@pytest.mark.parametrize('name', ['', '   ', '..', '.', '/absolute', 'foo/bar', 'foo\\bar', 'a\x00b', 'x' * 256, 1])
+def test_create_folder_rejects_invalid_name_before_writing(setup, name):
+    """Require one valid nonempty directory name and reject invalid types."""
+    client, state, _ = setup
+    connect(client)
+    before = len(state['requests'])
+    response = client.post('/folders', json={'parent': '/Docs', 'name': name})
+    assert response.status_code in (400, 422)
+    assert len(state['requests']) == before
+
+
+@pytest.mark.parametrize('parent', ['relative', '//other.example.test', '/a/../b', '/a//b', '/a\x00b'])
+def test_create_folder_rejects_unsafe_parent_before_writing(setup, parent):
+    """Prevent folder creation through a relative or escaping destination path."""
+    client, state, _ = setup
+    connect(client)
+    before = len(state['requests'])
+    response = client.post('/folders', json={'parent': parent, 'name': 'Child'})
+    assert response.status_code in (400, 422)
+    assert len(state['requests']) == before
+
+
+@pytest.mark.parametrize(('upstream_status', 'expected'), [
+    (302, 502), (403, 403), (405, 409), (409, 409), (412, 409), (500, 502),
+])
+def test_create_folder_preserves_dav_conflicts_and_never_redirects(setup, upstream_status, expected):
+    """Surface conflicts without following a redirect or exposing upstream details."""
+    client, state, _ = setup
+    connect(client)
+    state['browse_upstream'] = lambda _request: httpx.Response(
+        upstream_status, headers={'Location': 'https://other.example.test/receive'},
+        content=b'private upstream diagnostic',
+    )
+    before = len(state['requests'])
+    response = client.post('/folders', json={'parent': '/Docs', 'name': 'Child'})
+    assert response.status_code == expected
+    assert 'location' not in response.headers
+    assert 'private upstream diagnostic' not in response.text
+    assert [request.method for request in state['requests'][before:]] == ['MKCOL']
+    if upstream_status in (405, 412):
+        assert 'already exists' in response.json()['detail']
+    if upstream_status == 409:
+        assert 'already exists' not in response.json()['detail']
+
+
+def test_create_folder_reports_uncertain_outcome_after_dav_timeout(setup):
+    """Leave a timed out creation for the user to confirm rather than retrying it."""
+    client, state, _ = setup
+    connect(client)
+
+    def time_out(request: httpx.Request) -> httpx.Response:
+        """Simulate a server that accepts the MKCOL but sends no response."""
+        raise httpx.ReadTimeout('private upstream diagnostic', request=request)
+
+    state['browse_upstream'] = time_out
+    before = len(state['requests'])
+    response = client.post('/folders', json={'parent': '/Docs', 'name': 'Child'})
+    assert response.status_code == 502
+    assert 'may have' in response.json()['detail']
+    assert 'private upstream diagnostic' not in response.text
+    assert [request.method for request in state['requests'][before:]] == ['MKCOL']
+
+
+@pytest.mark.parametrize('content', [b'\x00\x80contents', b''])
+def test_upload_creates_file_within_linked_dav_root(setup, content):
+    """Send original bytes, including empty files, under the authenticated DAV root."""
+    client, state, _ = setup
+    connect(client)
+    state['browse_upstream'] = lambda _request: httpx.Response(201)
+    assert client.get('/status').json()['uploadMaxBytes'] == 10
+    path = '/Album/カメラ & %2e #1.png'
+    response = client.put(
+        '/upload', params={'path': path},
+        headers={**UPLOAD_HEADERS, 'If-None-Match': '"untrusted-etag"'}, content=content,
+    )
+    assert response.status_code == 201
+    assert response.json() == {'path': path}
+    request = state['requests'][-1]
+    assert request.method == 'PUT'
+    assert request.url.host == 'cloud.example.test'
+    assert request.url.raw_path == (
+        ROOT.encode() + b'Album/%E3%82%AB%E3%83%A1%E3%83%A9%20%26%20%252e%20%231.png'
+    )
+    assert request.headers['content-type'] == 'application/octet-stream'
+    assert request.headers['content-length'] == str(len(content))
+    assert request.headers['if-none-match'] == '*'
+    assert not {'cookie', 'origin', 'transfer-encoding'}.intersection(request.headers)
+    assert request.content == content
+
+
+@pytest.mark.parametrize(('headers', 'status'), [
+    ({'Cookie': ''}, 401),
+    (BOB, 409),
+    ({'Origin': 'https://other.example.test'}, 403),
+    ({'X-Sogo-Files': ''}, 403),
+    ({'Sec-Fetch-Site': 'cross-site'}, 403),
+])
+def test_upload_requires_linked_mailbox_and_write_request_policy(setup, headers, status):
+    """Reject uploads without the active linked session and same-origin write headers."""
+    client, state, _ = setup
+    connect(client)
+    before = len(state['requests'])
+    response = client.put(
+        '/upload', params={'path': '/file'}, headers={**UPLOAD_HEADERS, **headers}, content=b'x',
+    )
+    assert response.status_code == status
+    assert len(state['requests']) == before
+
+
+@pytest.mark.parametrize('path', ['/', '/Docs/', '/a/../file', '/a//file', '/a\\file', '/a\x00file', 'relative'])
+def test_upload_rejects_paths_without_safe_file_destination(setup, path):
+    """Validate the destination before initiating an upstream write."""
+    client, state, _ = setup
+    connect(client)
+    before = len(state['requests'])
+    response = client.put(
+        '/upload', params={'path': path}, headers=UPLOAD_HEADERS, content=b'x',
+    )
+    assert response.status_code == 400
+    assert len(state['requests']) == before
+
+
+@pytest.mark.parametrize(('headers', 'status'), [
+    ({'Content-Type': 'text/html'}, 415),
+    ({'Content-Encoding': 'gzip'}, 415),
+    ({'Content-Length': 'malformed'}, 400),
+    ({'Content-Length': '11'}, 413),
+    ({'Content-Length': '3'}, 400),
+])
+def test_upload_rejects_unsupported_or_misreported_bodies(setup, headers, status):
+    """Require a bounded, unencoded binary payload with a consistent byte count."""
+    client, state, _ = setup
+    connect(client)
+    before = len(state['requests'])
+    response = client.put(
+        '/upload', params={'path': '/file'}, headers={**UPLOAD_HEADERS, **headers}, content=b'x',
+    )
+    assert response.status_code == status
+    assert len(state['requests']) == before
+
+
+@pytest.mark.parametrize(('last_chunk', 'status'), [(b'67890', 201), (b'678901', 413)])
+def test_upload_checks_stream_length_without_header(setup, last_chunk, status):
+    """Count all incoming chunks before forwarding a length-checked upload."""
+    client, state, _ = setup
+    connect(client)
+    state['browse_upstream'] = lambda _request: httpx.Response(201)
+    before = len(state['requests'])
+
+    async def content():
+        """Send a body in separate chunks without declaring a byte count."""
+        yield b'12345'
+        yield last_chunk
+
+    async def upload():
+        """Send a chunked upload directly to the ASGI app."""
+        async with httpx.AsyncClient(
+            base_url=ORIGIN, transport=httpx.ASGITransport(app=client.app),
+        ) as async_client:
+            return await async_client.put(
+                '/upload', params={'path': '/file'},
+                headers={**ALICE, **ORIGIN_HEADERS, **UPLOAD_HEADERS}, content=content(),
+            )
+
+    response = asyncio.run(upload())
+    assert 'content-length' not in response.request.headers
+    assert response.status_code == status
+    if status == 201:
+        assert len(state['requests']) == before + 1
+        assert state['requests'][-1].content == b'1234567890'
+        assert state['requests'][-1].headers['content-length'] == '10'
+    else:
+        assert len(state['requests']) == before
+
+
+def test_upload_does_not_forward_an_interrupted_body(setup):
+    """Keep an incomplete request out of Nextcloud when the client disconnects."""
+    client, state, _ = setup
+    connect(client)
+    before = len(state['requests'])
+
+    async def interrupted(scope, _receive, send):
+        """Disconnect after sending only the first chunk to the application."""
+        events = iter([
+            {'type': 'http.request', 'body': b'partial', 'more_body': True},
+            {'type': 'http.disconnect'},
+        ])
+
+        async def receive():
+            """Produce the partial upload and its disconnect in order."""
+            return next(events)
+
+        await client.app(scope, receive, send)
+
+    async def upload() -> httpx.Response:
+        """Drive the disconnect directly at the ASGI request boundary."""
+        async with httpx.AsyncClient(
+            base_url=ORIGIN, transport=httpx.ASGITransport(app=interrupted),
+        ) as async_client:
+            return await async_client.put(
+                '/upload', params={'path': '/file'},
+                headers={**ALICE, **ORIGIN_HEADERS, **UPLOAD_HEADERS, 'Content-Length': '10'},
+            )
+
+    response = asyncio.run(upload())
+    assert response.status_code == 400
+    assert 'interrupted' in response.json()['detail']
+    assert len(state['requests']) == before
+
+
+@pytest.mark.parametrize(('upstream_status', 'expected'), [
+    (204, 502), (302, 502), (401, 401), (403, 403), (404, 404), (409, 409), (412, 409),
+    (413, 413), (423, 423), (429, 429), (507, 507), (500, 502),
+])
+def test_upload_surfaces_dav_errors_without_retrying_or_following_redirects(setup, upstream_status, expected):
+    """Respect DAV's refusal to overwrite and expose actionable file errors."""
+    client, state, _ = setup
+    connect(client)
+    state['browse_upstream'] = lambda _request: httpx.Response(
+        upstream_status, headers={'Location': 'https://other.example.test/receive'},
+        content=b'private upstream diagnostic',
+    )
+    before = len(state['requests'])
+    response = client.put(
+        '/upload', params={'path': '/file'}, headers=UPLOAD_HEADERS, content=b'x',
+    )
+    assert response.status_code == expected
+    assert 'location' not in response.headers
+    assert 'private upstream diagnostic' not in response.text
+    assert [request.method for request in state['requests'][before:]] == ['PUT']
+    if upstream_status == 412:
+        assert 'already exists' in response.json()['detail']
+    if upstream_status in (204, 500):
+        assert 'may have received the file' in response.json()['detail']
+
+
+def test_upload_reports_uncertain_outcome_after_dav_timeout(setup):
+    """A timeout after sending the PUT does not prove that the file is absent."""
+    client, state, _ = setup
+    connect(client)
+
+    def time_out(request: httpx.Request) -> httpx.Response:
+        """Simulate a server that fails to return a response."""
+        raise httpx.ReadTimeout('private upstream diagnostic', request=request)
+
+    state['browse_upstream'] = time_out
+    before = len(state['requests'])
+    response = client.put(
+        '/upload', params={'path': '/file'}, headers=UPLOAD_HEADERS, content=b'x',
+    )
+    assert response.status_code == 502
+    assert 'may have received the file' in response.json()['detail']
+    assert 'private upstream diagnostic' not in response.text
+    assert [request.method for request in state['requests'][before:]] == ['PUT']
+
+
 class FileChunks(httpx.SyncByteStream):
     """Supply a streamed file without generating Content-Length."""
 
@@ -654,14 +992,22 @@ def test_thumbnail_bounds_unencoded_stream_and_closes_it(setup, chunks, headers,
 
 @pytest.mark.parametrize('setup', [100 * 1024 * 1024], indirect=True)
 @pytest.mark.parametrize('cancel', [False, True])
-@pytest.mark.parametrize(('route', 'limit'), [('/attachment', 1), ('/thumbnail', 12)])
-def test_file_capacity_covers_response_send(setup, cancel, route, limit):
+@pytest.mark.parametrize(('route', 'limit', 'success'), [
+    ('/attachment', 1, 200), ('/thumbnail', 12, 200), ('/upload', 4, 201),
+])
+def test_file_capacity_covers_response_send(setup, cancel, route, limit, success):
     """Keep the permit through the downstream send and release it on completion or cancellation."""
     client, state, _ = setup
     connect(client)
-    state['browse_upstream'] = lambda _request: httpx.Response(
-        200, content=b'\x89PNG\r\n\x1a\n', headers={'content-type': 'image/png'},
-    )
+    def upstream(request: httpx.Request) -> httpx.Response:
+        """Return a creation response for writes and a bounded PNG for reads."""
+        if request.method == 'PUT':
+            return httpx.Response(201)
+        return httpx.Response(
+            200, content=b'\x89PNG\r\n\x1a\n', headers={'content-type': 'image/png'},
+        )
+
+    state['browse_upstream'] = upstream
 
     async def verify():
         """Fill one route's capacity while the other routes remain usable."""
@@ -690,21 +1036,33 @@ def test_file_capacity_covers_response_send(setup, cancel, route, limit):
         async with httpx.AsyncClient(
             base_url=ORIGIN, headers=ALICE, transport=httpx.ASGITransport(app=hold_responses),
         ) as concurrent_client:
+            async def request_file(endpoint: str, *, hold: bool = False) -> httpx.Response:
+                """Invoke the file route and optionally pause before sending its response."""
+                params = {'path': '/file'}
+                if hold:
+                    params['hold'] = '1'
+                if endpoint == '/upload':
+                    return await concurrent_client.put(
+                        endpoint, params=params, headers={**ORIGIN_HEADERS, **UPLOAD_HEADERS}, content=b'x',
+                    )
+                return await concurrent_client.get(endpoint, params=params)
+
             held = [
-                asyncio.create_task(concurrent_client.get(route + '?path=/file&hold=1'))
+                asyncio.create_task(request_file(route, hold=True))
                 for _ in range(limit)
             ]
             try:
                 await asyncio.wait_for(all_sending.wait(), timeout=5)
                 before = len(state['requests'])
-                busy = await concurrent_client.get(route, params={'path': '/file'})
+                busy = await request_file(route)
                 assert busy.status_code == 503
                 assert busy.headers['cache-control'] == 'no-store'
                 assert len(state['requests']) == before
                 assert (await concurrent_client.get('/status')).status_code == 200
                 assert (await concurrent_client.get('/download', params={'path': '/file'})).status_code == 200
-                other_route = '/thumbnail' if route == '/attachment' else '/attachment'
-                assert (await concurrent_client.get(other_route, params={'path': '/file'})).status_code == 200
+                for other, expected in (('/attachment', 200), ('/thumbnail', 200), ('/upload', 201)):
+                    if other != route:
+                        assert (await request_file(other)).status_code == expected
             finally:
                 if cancel:
                     for task in held:
@@ -714,8 +1072,10 @@ def test_file_capacity_covers_response_send(setup, cancel, route, limit):
                 if cancel:
                     assert all(isinstance(result, asyncio.CancelledError) for result in results)
                 else:
-                    assert all(isinstance(result, httpx.Response) and result.status_code == 200 for result in results)
-            assert (await concurrent_client.get(route, params={'path': '/file'})).status_code == 200
+                    assert all(
+                        isinstance(result, httpx.Response) and result.status_code == success for result in results
+                    )
+            assert (await request_file(route)).status_code == success
 
     asyncio.run(verify())
 

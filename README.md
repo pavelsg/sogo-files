@@ -23,6 +23,18 @@ password in the sharing dialog, then choose **Create and insert link** to add a
 read-only public link to the draft. HTML messages display the filename as the
 link text. Plain-text messages include the name and URL.
 
+In the Files tab, open a folder and choose **Upload files** to select one or
+more files. Uploads use the current folder in both List and Gallery. If a
+filename already exists, that file is skipped and reported. Nextcloud enforces
+folder permissions, file policies, and storage quotas. To create a destination
+for an upload, choose **New folder**, enter its name, then open the new folder
+and choose **Upload files**.
+
+To save a received attachment, use the **Save to Nextcloud** icon beside
+the attachment's Download button. Browse to a destination or use **New folder**,
+then select **Save here**. The transfer uses the same upload limit and preserves
+any existing file with the same name.
+
 ## Authentication and account linking
 
 Open **SOGo Preferences → Nextcloud** to see the linked account, connect with
@@ -143,14 +155,17 @@ The example Nginx configuration connects to the bridge over a local Unix socket.
    MYSQL_DSN="mysql://sogo_files:REPLACE_WITH_DATABASE_PASSWORD@db.example.com:3306/sogo_files?tls=verify-identity"
    CREDENTIAL_KEY=REPLACE_WITH_GENERATED_FERNET_KEY
    ATTACHMENT_MAX_BYTES=15728640
+   UPLOAD_MAX_BYTES=104857600
    ```
 
 4. Install [the systemd unit](deploy/sogo-files.service.example) as
    `/etc/systemd/system/sogo-files.service`, then reload systemd and start the
    service. The example runs one worker on `/run/sogo-files/api.sock`.
-5. Add [the Nginx location](deploy/nginx-files.conf.example) to the server
-   block that handles the public SOGo origin. It forwards the SOGo cookie and
-   strips the API prefix for the bridge. Check the configuration with
+5. Add [the Nginx locations](deploy/nginx-files.conf.example) to the server
+   block that handles the public SOGo origin. They forward the SOGo cookie and
+   strip the API prefix for the bridge. Add the separate upload location
+   when upgrading from a deployment with only the general API location.
+   Check the configuration with
    `nginx -t` before reloading. Restart Nginx if you changed its worker's group
    membership.
 6. Run [the frontend installer](deploy/install-frontend.sh) with permission

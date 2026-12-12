@@ -7,6 +7,8 @@
   // Nextcloud's mark from nextcloud/server, core/img/logo/logo.svg.
   const NEXTCLOUD_MARK = 'm128 7c-25.871 0-47.817 17.485-54.713 41.209-5.9795-12.461-18.642-21.209-33.287-21.209-20.304 0-37 16.696-37 37s16.696 37 37 37c14.645 0 27.308-8.7481 33.287-21.209 6.8957 23.724 28.842 41.209 54.713 41.209s47.817-17.485 54.713-41.209c5.9795 12.461 18.642 21.209 33.287 21.209 20.304 0 37-16.696 37-37s-16.696-37-37-37c-14.645 0-27.308 8.7481-33.287 21.209-6.8957-23.724-28.842-41.209-54.713-41.209zm0 22c19.46 0 35 15.54 35 35s-15.54 35-35 35-35-15.54-35-35 15.54-35 35-35zm-88 20c8.4146 0 15 6.5854 15 15s-6.5854 15-15 15-15-6.5854-15-15 6.5854-15 15-15zm176 0c8.4146 0 15 6.5854 15 15s-6.5854 15-15 15-15-6.5854-15-15 6.5854-15 15-15z';
   const SHARE_OUTCOME_UNKNOWN = 'Nextcloud may have created the link. Check sharing settings in Nextcloud before retrying.';
+  const UPLOAD_OUTCOME_UNKNOWN = 'Nextcloud may have received the file. Refresh the folder before retrying.';
+  const FOLDER_OUTCOME_UNKNOWN = 'Nextcloud may have created the folder. Refresh the listing before retrying.';
   // SOGo loads this script from its static WebServerResources directory.
   const script = document.currentScript;
   const css = document.createElement('link');
@@ -17,6 +19,8 @@
   const NAV = '.sg-toolbar-group-last';
   const NATIVE_MODULE_PATH = /\/(?:Mail|Contacts|Calendar)\/?$/;
   const INPUT = '#mailEditor input#fileInput[type="file"]';
+  const MESSAGE_ATTACHMENT_CARD = '.msg-body > div > .mailer_mailcontent:is(.msg-attachment-link, .msg-attachment-image) > .sg-mail-part[sg-compile] > md-card';
+  const MAIL_DOWNLOAD_PATH = /^\/SOGo\/so\/[^/]+\/Mail\/(?:[^/]+\/)+asAttachment\/[^/]+$/;
   const PREFERENCES_SECTION = 'nextcloud';
   const NARROW = window.matchMedia('(max-width: 760px)');
   const THUMBNAIL_EXTENSIONS = /\.(?:avif|bmp|gif|heic|heif|jpe?g|png|tiff?|webp|pdf|docx?|od[ptsg]|pptx?|xlsx?|mp4|mov|webm)$/i;
@@ -26,6 +30,7 @@
     'team-folders': 'Team folders', tags: 'Tags', 'folder-tree': 'Folder tree'
   };
   const layoutPreferences = {workspace: 'list', picker: 'list'};
+  const FOLDER_VIEWS = ['all', 'personal', 'folder-tree'];
   const fileNames = new Intl.Collator(undefined, {numeric: true, sensitivity: 'base'});
   const listColumns = {
     name: {label: 'Name'},
@@ -100,7 +105,7 @@
 
   /** Create an icon button using the Nextcloud mark and an accessible label. */
   function nextcloudButton(label, fn, cls) {
-    const node = button(undefined, fn, `md-icon-button ${cls}`);
+    const node = button(undefined, fn, cls);
     node.setAttribute('aria-label', label);
     node.title = label;
     node.append(svgIcon(NEXTCLOUD_MARK, '0 0 256 128', 'sf-nextcloud-icon'));
@@ -110,18 +115,23 @@
   function url(endpoint, path) {
     return API + endpoint + (path === undefined ? '' : '?' + new URLSearchParams({path}));
   }
-  /** Call the authenticated SOGo Files bridge and preserve upstream errors. */
+  /** Call the authenticated Files bridge with JSON data or a raw file. */
   async function call(endpoint, method = 'GET', body, signal) {
+    const binary = body instanceof Blob;
     const res = await fetch(API + endpoint, {
       method, signal, credentials: 'same-origin', redirect: 'error', cache: 'no-store',
-      headers: {'X-SOGo-Files': '1', ...(body !== undefined ? {'Content-Type':'application/json'} : {})},
-      ...(body !== undefined ? {body: JSON.stringify(body)} : {})
+      headers: {'X-SOGo-Files': '1', ...(body !== undefined
+        ? {'Content-Type': binary ? 'application/octet-stream' : 'application/json'} : {})},
+      ...(body !== undefined ? {body: binary ? body : JSON.stringify(body)} : {})
     });
     if (!res.ok) {
       let detail;
       try { detail = (await res.json()).detail; } catch (_) { /* gateway may return HTML */ }
       if (typeof detail === 'string') throw new Error(detail);
       if (endpoint === '/share' && res.status >= 500) throw new Error(SHARE_OUTCOME_UNKNOWN);
+      if (endpoint === '/folders' && res.status >= 500) throw new Error(FOLDER_OUTCOME_UNKNOWN);
+      if (binary && res.status === 413) throw new Error('File exceeds the upload size limit.');
+      if (binary && res.status >= 500) throw new Error(UPLOAD_OUTCOME_UNKNOWN);
       throw new Error(`Request failed (${res.status}). Check your SOGo session.`);
     }
     return res.json();
@@ -162,8 +172,11 @@
     active = null;
     closeRowMenu(s);
     closeShareForm(s);
+    closeFolderForm(s);
     s.listRequest?.abort();
+    s.saveRequest?.abort();
     for (const request of s.treeRequests ?? []) request.abort();
+    if (s.save) s.root.close();
     s.root.remove();
     s.trigger?.setAttribute('aria-expanded', 'false');
     s.trigger?.removeAttribute('aria-current');
@@ -178,6 +191,7 @@
   /** Update the Files workspace or picker's styling from its resized host. */
   function layout(s) {
     if (!valid(s)) return;
+    if (s.save) return;
     if (s.input) {
       stylePickerFromComposer(s.root, s.root.parentElement);
       return;
@@ -311,18 +325,24 @@
     }
   }
 
-  /** Construct the Files workspace while preserving the original composer picker. */
-  function open(trigger, input = null) {
+  /** Open Files, the composer picker, or a destination picker for a received attachment. */
+  function open(trigger, {input = null, save = null} = {}) {
     if (active && active.trigger === trigger) { close(); return; }
     close();
-    const root = el('section', undefined, 'sf-panel' + (input ? ' sf-picker' : ''));
-    root.setAttribute('role', input ? 'dialog' : 'region');
-    root.setAttribute('aria-label', input ? 'Attach from Nextcloud' : 'Nextcloud files');
-    const header = el('header', undefined, input ? 'sf-header md-toolbar-tools' : 'sf-header');
-    const title = el('h2', input ? 'Attach from Files' : 'Files');
+    const picker = Boolean(input || save);
+    const root = el(save ? 'dialog' : 'section', undefined, picker ? 'sf-panel sf-picker' : 'sf-panel');
+    if (save) {
+      root.classList.add('sf-save-picker');
+      root.setAttribute('aria-modal', 'true');
+      root.addEventListener('cancel', event => { event.preventDefault(); close(); });
+    }
+    root.setAttribute('role', picker ? 'dialog' : 'region');
+    root.setAttribute('aria-label', save ? 'Save to Nextcloud' : input ? 'Attach from Nextcloud' : 'Nextcloud files');
+    const header = el('header', undefined, picker ? 'sf-header md-toolbar-tools' : 'sf-header');
+    const title = el('h2', save ? 'Save to Nextcloud' : input ? 'Attach from Files' : 'Files');
     title.tabIndex = -1;
     const account = el('span', '', 'sf-account');
-    const closePicker = input ? iconButton('Close', 'close', close, 'sf-picker-close') : null;
+    const closePicker = picker ? iconButton('Close', 'close', close, 'sf-picker-close') : null;
     const controls = el('div', undefined, 'sf-controls');
     const crumbs = el('nav', undefined, 'sf-crumbs');
     crumbs.setAttribute('aria-label', 'File path');
@@ -330,12 +350,12 @@
     status.setAttribute('role', 'status');
     status.setAttribute('aria-live', 'polite');
     const body = el('div', undefined, 'sf-body');
-    const shareDialog = el('dialog', undefined, 'sf-share-dialog');
+    const shareDialog = el('dialog', undefined, 'sf-action-dialog');
     shareDialog.setAttribute('aria-labelledby', 'sf-share-dialog-title');
     shareDialog.setAttribute('aria-modal', 'true');
     const layoutContext = input ? 'picker' : 'workspace';
     const s = {
-      root, trigger, input, account, controls, crumbs, status, body, shareDialog,
+      root, trigger, input, save, account, controls, crumbs, status, body, shareDialog,
       path: '/', view: 'all', tag: null, seq: 0, busy: false, limit: 0, connected: false,
       layoutContext, itemLayout: layoutPreferences[layoutContext], items: null, listSort: null
     };
@@ -350,19 +370,40 @@
       const toolbar = el('md-toolbar', undefined, 'sf-picker-toolbar');
       toolbar.append(header);
       const locationBar = el('div', undefined, 'sf-picker-location');
-      const refreshButton = iconButton('Refresh', 'refresh', () => refresh(s));
-      locationBar.append(crumbs, s.layoutSwitch, refreshButton);
+      s.refreshButton = iconButton('Refresh', 'refresh', () => refresh(s));
+      locationBar.append(crumbs);
+      if (!save) locationBar.append(s.layoutSwitch);
+      locationBar.append(s.refreshButton);
       root.append(toolbar, controls, locationBar, status, body);
+      if (save) {
+        const footer = el('footer', undefined, 'sf-save-footer');
+        s.saveStatus = el('div', undefined, 'sf-save-status');
+        s.saveStatus.setAttribute('role', 'status');
+        s.saveButton = button('Save here', () => s.saved ? close() : saveAttachment(s), 'sf-primary');
+        s.saveButton.disabled = true;
+        const filename = el('p', save.name, 'sf-save-filename');
+        footer.append(filename, s.saveButton, s.saveStatus);
+        root.append(footer);
+        const hostToolbar = trigger.closest('.msg-body')?.closest('md-card-content')?.closest('md-card')
+          ?.querySelector(':scope > md-toolbar');
+        const nativeToolbar = hostToolbar || document.querySelector(NAV)?.closest('md-toolbar');
+        sampleTheme(root, [
+          [nativeToolbar, 'backgroundColor', '--sf-picker-toolbar-bg'],
+          [nativeToolbar, 'color', '--sf-picker-toolbar-fg']
+        ]);
+      }
     } else {
       const surface = el('div', undefined, 'sf-surface');
       const drawer = iconButton('Browse file views', 'menu', () => setSidebarOpen(s, !s.drawerOpen), 'sf-drawer-button');
       drawer.setAttribute('aria-controls', 'sf-sidebar');
       drawer.setAttribute('aria-expanded', 'false');
       s.drawer = drawer;
+      s.uploadStatus = el('div', undefined, 'sf-status sf-upload-status');
+      s.uploadStatus.setAttribute('role', 'status');
       composeSidebar(s);
       title.classList.add('sf-screen-reader');
       header.append(drawer, crumbs, s.layoutSwitch, controls);
-      surface.append(header, status, body);
+      surface.append(header, s.uploadStatus, status, body);
       root.append(title, s.sidebar, surface);
       breadcrumbs(s);
       styleFromHost(s);
@@ -373,7 +414,8 @@
     (composer || document.body).append(root);
     active = s;
     trigger.setAttribute('aria-expanded', 'true');
-    if (!input) activateWorkspace(s);
+    if (save) root.showModal();
+    else if (!input) activateWorkspace(s);
     layout(s);
     (closePicker ?? title).focus();
     refresh(s);
@@ -510,6 +552,7 @@
     const branch = el('li');
     const row = el('div', undefined, 'sf-tree-row');
     const children = el('ul', undefined, 'sf-tree');
+    children.dataset.path = item.path;
     children.hidden = true;
     const toggle = iconButton(`Expand ${item.name}`, 'chevron_right', () => {
       const expanded = toggleGroup(toggle, children);
@@ -565,6 +608,17 @@
     if (!s.tree.hidden) loadTree(s, s.tree, '/');
   }
 
+  /** Refresh a cached parent branch after creating one of its child folders. */
+  function reloadTreeBranch(s, path) {
+    if (!s.tree) return;
+    const branch = path === '/' ? s.tree : Array.from(s.tree.querySelectorAll('ul[data-path]'))
+      .find(node => node.dataset.path === path);
+    if (!branch?.dataset.state) return;
+    delete branch.dataset.state;
+    branch.replaceChildren();
+    if (!branch.hidden) loadTree(s, branch, path);
+  }
+
   /** Link to Nextcloud settings using the Preferences path supplied by SOGo. */
   function connectionSettingsLink(s) {
     const nativeLink = document.querySelector('md-sidenav a.md-icon-button[href*="/Preferences"]');
@@ -576,8 +630,8 @@
       destination.hash = `!/${PREFERENCES_SECTION}`;
       const link = el('a', 'Nextcloud settings', 'md-button sf-button sf-primary');
       link.href = destination.href;
-      if (s.input) {
-        // Keep the draft open while authorization runs in Preferences.
+      if (s.input || s.save) {
+        // Keep the picker open while authorization runs in Preferences.
         link.target = '_blank';
         link.rel = 'noopener noreferrer';
       } else {
@@ -592,22 +646,29 @@
 
   /** Load the connection and show either file browsing or a link to account settings. */
   async function refresh(s) {
+    if (s.saving) return;
     closeRowMenu(s);
     closeShareForm(s);
+    closeFolderForm(s);
     const version = ++s.seq;
     s.listRequest?.abort();
     s.listRequest = null;
     s.body.removeAttribute('aria-busy');
     s.layoutSwitch.hidden = true;
+    s.items = null;
+    updateFolderControls(s);
     tell(s, 'Checking connection…');
     try {
       const st = await call('/status');
       if (!valid(s) || version !== s.seq) return;
       s.connected = st.connected;
       s.limit = st.attachmentMaxBytes;
+      s.uploadLimit = Number.isSafeInteger(st.uploadMaxBytes) && st.uploadMaxBytes > 0 ? st.uploadMaxBytes : 0;
       s.attachmentDebugNotice = st.attachmentDebugNotice === true;
       s.account.textContent = st.connected ? `Connected as ${st.account}` : (s.input ? '' : 'Nextcloud');
       s.controls.replaceChildren();
+      s.uploadButton = null;
+      s.newFolderButton = null;
       s.items = null;
       s.body.replaceChildren();
       if (s.views) {
@@ -615,21 +676,197 @@
         for (const control of s.views.querySelectorAll('button')) control.disabled = !s.connected;
       }
       if (!st.connected) {
-        tell(s, s.input
+        tell(s, s.input || s.save
           ? 'Connect Nextcloud in Preferences, then refresh here.'
           : 'Connect your account in SOGo Preferences under Nextcloud.');
         const settings = connectionSettingsLink(s);
         if (settings) s.controls.append(settings);
         return;
       }
-      if (!s.input) s.controls.append(iconButton('Refresh', 'refresh', () => refresh(s)));
-      else if (s.attachmentDebugNotice) {
+      if (s.save) {
+        s.newFolderButton = button('New folder', () => openFolderForm(s), 'sf-folder-action');
+        s.controls.append(s.newFolderButton);
+        if (!s.uploadLimit) setStatus(s.saveStatus, 'Uploading to Nextcloud is unavailable.', true);
+        else if (!s.saved) setStatus(s.saveStatus, '');
+      } else if (!s.input) {
+        s.newFolderButton = button('New folder', () => openFolderForm(s), 'sf-folder-action');
+        s.controls.append(s.newFolderButton, iconButton('Refresh', 'refresh', () => refresh(s)));
+        if (s.uploadLimit) addUploadControl(s, s.uploadLimit);
+      } else if (s.attachmentDebugNotice) {
         s.controls.append(el('span', `Attachment limit: ${size(s.limit)} per file`, 'sf-muted'));
       }
       await browse(s);
     } catch (e) {
       if (valid(s) && version === s.seq) tell(s, e.message, true);
     }
+  }
+
+  /** Add the workspace's native file chooser and bind it to the loaded folder. */
+  function addUploadControl(s, limit) {
+    const chooser = el('input');
+    chooser.type = 'file';
+    chooser.multiple = true;
+    chooser.hidden = true;
+    let destination;
+    s.uploadButton = button('Upload files', () => {
+      destination = {path: s.path, version: s.seq};
+      chooser.click();
+    }, 'sf-folder-action');
+    chooser.addEventListener('change', () => {
+      const files = Array.from(chooser.files);
+      chooser.value = '';
+      if (valid(s) && destination?.version === s.seq && !s.uploadButton.disabled && files.length) {
+        uploadFiles(s, destination, files, limit);
+      }
+    });
+    s.controls.prepend(s.uploadButton, chooser);
+  }
+
+  /** Offer folder actions only while a directory listing is available. */
+  function updateFolderControls(s) {
+    const directory = FOLDER_VIEWS.includes(s.view);
+    if (s.uploadButton) {
+      s.uploadButton.hidden = !directory;
+      s.uploadButton.disabled = !s.items || Boolean(s.uploading);
+    }
+    if (s.newFolderButton) {
+      s.newFolderButton.hidden = !directory;
+      s.newFolderButton.disabled = !s.items || Boolean(s.creatingFolder || s.saving);
+    }
+    if (s.save) {
+      s.refreshButton.disabled = Boolean(s.saving);
+      s.saveButton.disabled = !s.saved && (!s.items || !s.uploadLimit || Boolean(s.creatingFolder || s.saving));
+    }
+  }
+
+  /** Close the folder form and optionally return focus to its toolbar button. */
+  function closeFolderForm(s, restoreFocus = false) {
+    const {folderDialog} = s;
+    if (!folderDialog) return;
+    folderDialog.close();
+    folderDialog.remove();
+    s.folderDialog = null;
+    if (restoreFocus) s.newFolderButton?.focus({preventScroll: true});
+  }
+
+  /** Ask for one directory name and create it inside the current folder. */
+  function openFolderForm(s) {
+    if (!valid(s) || s.newFolderButton.disabled || s.folderDialog) return;
+    const {path: parent, seq: version} = s;
+    const dialog = el('dialog', undefined, 'sf-action-dialog');
+    const title = el('h2', 'New folder', 'sf-action-dialog-title');
+    title.id = 'sf-new-folder-title';
+    dialog.setAttribute('aria-labelledby', title.id);
+    dialog.setAttribute('aria-modal', 'true');
+    const form = el('form');
+    const content = el('div', undefined, 'sf-action-dialog-body');
+    const actions = el('div', undefined, 'sf-action-dialog-actions');
+    const label = el('label', 'Folder name');
+    const name = el('input');
+    name.type = 'text';
+    name.required = true;
+    name.maxLength = 255;
+    const feedback = el('p');
+    feedback.setAttribute('role', 'status');
+    label.append(name);
+    content.append(label, feedback);
+    const cancel = button('Cancel', () => closeFolderForm(s, true));
+    const submit = el('button', 'Create folder', 'md-button sf-button sf-primary');
+    submit.type = 'submit';
+    actions.append(cancel, submit);
+    form.append(content, actions);
+    dialog.append(title, form);
+    dialog.addEventListener('cancel', event => {
+      event.preventDefault();
+      closeFolderForm(s, true);
+    });
+    form.addEventListener('submit', async event => {
+      event.preventDefault();
+      if (s.creatingFolder || version !== s.seq) return;
+      const value = name.value;
+      if (!value.trim() || value === '.' || value === '..' || /[\/\\\x00-\x1f\x7f]/.test(value)) {
+        setStatus(feedback, 'Enter a single folder name.', true);
+        name.focus();
+        return;
+      }
+      s.creatingFolder = true;
+      updateFolderControls(s);
+      name.readOnly = true;
+      submit.disabled = true;
+      setStatus(feedback, 'Creating folder…');
+      let restoreFocus = false;
+      try {
+        await call('/folders', 'POST', {parent, name: value});
+        if (!valid(s)) return;
+        reloadTreeBranch(s, parent);
+        if (version === s.seq) {
+          closeFolderForm(s);
+          await browse(s);
+          restoreFocus = s.seq === version + 1;
+        }
+      } catch (e) {
+        if (!valid(s) || version !== s.seq) return;
+        const detail = e instanceof TypeError || e instanceof SyntaxError ? FOLDER_OUTCOME_UNKNOWN : e.message;
+        if (dialog.open) {
+          setStatus(feedback, detail, true);
+          name.focus();
+        } else {
+          tell(s, detail, true);
+          restoreFocus = true;
+        }
+      } finally {
+        s.creatingFolder = false;
+        name.readOnly = false;
+        submit.disabled = false;
+        updateFolderControls(s);
+        if (restoreFocus && valid(s)) s.newFolderButton?.focus({preventScroll: true});
+      }
+    });
+    s.folderDialog = dialog;
+    s.root.append(dialog);
+    dialog.showModal();
+    name.focus();
+  }
+
+  /** Upload files independently and refresh the original folder if still open. */
+  async function uploadFiles(s, {path, version}, files, limit) {
+    const failed = [];
+    let uploaded = 0;
+    s.uploading = true;
+    updateFolderControls(s);
+    try {
+      for (const [index, file] of files.entries()) {
+        if (!valid(s)) return;
+        setStatus(s.uploadStatus, `Uploading ${index + 1} of ${files.length} to ${path}…`);
+        if (file.size > limit) {
+          failed.push(`${file.name}: exceeds the ${size(limit)} upload limit.`);
+          continue;
+        }
+        try {
+          await uploadToFolder(path, file.name, file);
+          uploaded++;
+        } catch (e) {
+          failed.push(`${file.name}: ${e instanceof TypeError ? UPLOAD_OUTCOME_UNKNOWN : e.message}`);
+        }
+      }
+      if (!valid(s)) return;
+      if (uploaded && s.seq === version) await browse(s);
+      if (valid(s)) {
+        setStatus(s.uploadStatus, [
+          `Uploaded ${uploaded} of ${files.length} to ${path}.`,
+          ...failed
+        ].join('\n'), failed.length > 0);
+      }
+    } finally {
+      s.uploading = false;
+      updateFolderControls(s);
+    }
+  }
+
+  /** Send a single file through the create-only Nextcloud upload endpoint. */
+  function uploadToFolder(folder, name, file, signal) {
+    const params = new URLSearchParams({path: folder.replace(/\/$/, '') + '/' + name});
+    return call('/upload?' + params, 'PUT', file, signal);
   }
   /** Load the current account and show the available action in Preferences. */
   async function refreshConnection(s, notice = '', error = false) {
@@ -759,7 +996,7 @@
   function breadcrumbs(s) {
     const rootLabel = VIEWS[s.view];
     const goTo = path => browse(s, path, s.view, null);
-    const root = s.input || s.path !== '/' || s.tag
+    const root = s.input || s.save || s.path !== '/' || s.tag
       ? button(rootLabel, () => goTo('/'))
       : el('span', rootLabel, 'sf-current-crumb');
     s.crumbs.replaceChildren(root);
@@ -780,7 +1017,7 @@
 
   /** Replace the current listing and cancel navigation that can no longer be shown. */
   async function browse(s, path = s.path, view = s.view, tag = s.tag) {
-    if (!valid(s) || !s.connected) return;
+    if (!valid(s) || !s.connected || s.saving) return;
     closeRowMenu(s);
     const version = ++s.seq;
     s.listRequest?.abort();
@@ -790,9 +1027,11 @@
     s.path = path;
     s.tag = tag;
     s.items = null;
+    updateFolderControls(s);
     const isTagIndex = view === 'tags' && !tag;
     s.layoutSwitch.hidden = isTagIndex;
     closeShareForm(s);
+    closeFolderForm(s);
     s.body.replaceChildren();
     s.body.setAttribute('aria-busy', 'true');
     breadcrumbs(s);
@@ -806,11 +1045,11 @@
       updateSelection(s);
       if (isTagIndex) renderTags(s, data.tags);
       else {
-        s.items = data.items;
+        s.items = s.save ? data.items.filter(item => item.type === 'directory') : data.items;
         renderListing(s);
       }
-      const count = isTagIndex ? data.tags.length : data.items.length;
-      const unit = isTagIndex ? 'tag' : 'item';
+      const count = isTagIndex ? data.tags.length : s.items.length;
+      const unit = s.save ? 'folder' : isTagIndex ? 'tag' : 'item';
       tell(s, `${count} ${unit}${count === 1 ? '' : 's'}`);
     } catch (e) {
       if (valid(s) && s.seq === version) tell(s, e.message, true);
@@ -818,6 +1057,7 @@
       if (valid(s) && s.seq === version) {
         s.body.removeAttribute('aria-busy');
         s.listRequest = null;
+        updateFolderControls(s);
       }
     }
   }
@@ -850,9 +1090,18 @@
     const items = s.items;
     s.body.replaceChildren();
     s.body.scrollTop = 0;
-    if (!items.length) {
-      const folder = ['all', 'personal', 'folder-tree'].includes(s.view);
-      s.body.append(el('p', folder ? 'This folder is empty.' : 'No files to show.', 'sf-muted'));
+    if (s.save && items.length) {
+      const folders = el('ul', undefined, 'sf-tag-list');
+      folders.setAttribute('aria-label', 'Destination folders');
+      for (const folder of items) {
+        const row = el('li');
+        row.append(navigationButton(folder.name, () => openFolder(s, folder), 'folder'));
+        folders.append(row);
+      }
+      s.body.append(folders);
+    } else if (!items.length) {
+      const folder = FOLDER_VIEWS.includes(s.view);
+      s.body.append(el('p', s.save ? 'No subfolders.' : folder ? 'This folder is empty.' : 'No files to show.', 'sf-muted'));
     } else {
       s.body.append(s.itemLayout === 'gallery' ? renderGallery(s, items) : renderTable(s, items));
     }
@@ -1251,8 +1500,8 @@
     s.shareTrigger = trigger;
     const version = s.seq;
     const {shareDialog} = s;
-    const content = el('div', undefined, 'sf-share-dialog-body');
-    const actions = el('div', undefined, 'sf-share-dialog-actions');
+    const content = el('div', undefined, 'sf-action-dialog-body');
+    const actions = el('div', undefined, 'sf-action-dialog-actions');
     const feedback = el('p');
     feedback.setAttribute('role', 'status');
     const report = (message, error = false) => {
@@ -1316,7 +1565,7 @@
     }, 'sf-primary');
     content.append(el('strong', `Create public read-only link for ${item.name}`), el('p', 'Anyone with the link can access this item until the link expires, subject to Nextcloud policy. Use a password for sensitive files.'), daysLabel, pwLabel);
     const cancel = button('Cancel', () => closeShareForm(s, true));
-    const title = el('h2', 'Share link', 'sf-share-dialog-title');
+    const title = el('h2', 'Share link', 'sf-action-dialog-title');
     title.id = 'sf-share-dialog-title';
     content.append(feedback);
     actions.append(cancel, submit);
@@ -1402,12 +1651,127 @@
       if (trigger) trigger.disabled = false;
     }
   }
-  /** Add the Files toolbar button and composer action to rendered SOGo views. */
+  /** Read the filename and same-origin download URL from a native attachment card. */
+  function messageAttachment(card) {
+    if (!card.isConnected || !card.matches(MESSAGE_ATTACHMENT_CARD)) return null;
+    // A sender can include lookalike markup inside the message body.
+    if (card.parentElement.parentElement.closest('.sg-mail-part, [ng-bind-html]')) return null;
+    const actions = card.querySelector(':scope > md-dialog-actions');
+    const download = [...(actions?.querySelectorAll(':scope > a.sg-icon-button[href]') ?? [])]
+      .find(link => link.querySelector('md-icon')?.textContent.trim() === 'file_download');
+    const sourceName = card.querySelector(':scope > md-card-content > p.md-caption[title]')?.title;
+    if (!download || !sourceName) return null;
+    let url;
+    try { url = new URL(download.href); } catch (_) { return null; }
+    if (url.origin !== location.origin || url.username || url.password || url.search || url.hash
+        || !MAIL_DOWNLOAD_PATH.test(url.pathname)) return null;
+    const name = sourceName.replace(/[\/\\\x00-\x1f\x7f]/g, '_');
+    if (!name.trim() || name === '.' || name === '..') return null;
+    return {card, download, url: url.href, name};
+  }
+
+  /** Fetch the attachment with the SOGo session and cap bytes before uploading. */
+  async function readMessageAttachment(source, limit, signal) {
+    const response = await fetch(source.url, {
+      mode: 'same-origin', credentials: 'same-origin', cache: 'no-store', redirect: 'error', signal
+    });
+    const disposition = response.headers.get('Content-Disposition') || '';
+    // SOGo gives unnamed mail parts a display label but omits Content-Disposition.
+    const unnamed = !disposition && /^untitled(?:-\d+(?:-\d+)*)?$/.test(source.name)
+      && response.headers.get('Content-Type')?.split(';', 1)[0].trim().toLowerCase() === 'application/octet-stream';
+    if (response.status !== 200 || (!unnamed && !/^attachment(?:\s*;|$)/i.test(disposition))) {
+      await response.body?.cancel();
+      throw new Error('SOGo did not return a downloadable attachment.');
+    }
+
+    const tooLarge = `Attachment exceeds the ${size(limit)} upload limit.`;
+    if (Number(response.headers.get('Content-Length')) > limit) {
+      await response.body?.cancel();
+      throw new Error(tooLarge);
+    }
+    if (!response.body) return new Blob();
+    const reader = response.body.getReader();
+    const chunks = [];
+    let bytes = 0;
+    try {
+      while (true) {
+        const {done, value} = await reader.read();
+        if (done) return new Blob(chunks);
+        bytes += value.byteLength;
+        if (bytes > limit) {
+          await reader.cancel();
+          throw new Error(tooLarge);
+        }
+        chunks.push(value);
+      }
+    } finally {
+      reader.releaseLock();
+    }
+  }
+
+  /** Save the current message attachment only after the user confirms its folder. */
+  async function saveAttachment(s) {
+    if (!valid(s) || s.saveButton.disabled) return;
+    const {save: source, path} = s;
+    const sameAttachment = () => {
+      const current = messageAttachment(source.card);
+      return current?.url === source.url && current.name === source.name;
+    };
+    const request = new AbortController();
+    let writing = false;
+    s.saveRequest = request;
+    s.saving = true;
+    updateFolderControls(s);
+    setStatus(s.saveStatus, 'Reading attachment…');
+    try {
+      if (!sameAttachment()) throw new Error('The attachment changed. Open the message and try again.');
+      const file = await readMessageAttachment(source, s.uploadLimit, request.signal);
+      if (!valid(s) || request.signal.aborted) return;
+      if (!sameAttachment()) throw new Error('The attachment changed. Open the message and try again.');
+      writing = true;
+      setStatus(s.saveStatus, `Saving to ${path}…`);
+      await uploadToFolder(path, source.name, file, request.signal);
+      if (!valid(s)) return;
+      s.saved = true;
+      s.saveButton.textContent = 'Done';
+      setStatus(s.saveStatus, `Saved ${source.name} to ${path}.`);
+    } catch (e) {
+      if (!valid(s)) return;
+      const detail = e instanceof TypeError || e instanceof SyntaxError
+        ? writing ? UPLOAD_OUTCOME_UNKNOWN : 'Could not read the attachment from SOGo. Try again.'
+        : e.message;
+      setStatus(s.saveStatus, detail, true);
+    } finally {
+      s.saving = false;
+      s.saveRequest = null;
+      updateFolderControls(s);
+      if (valid(s) && s.saved) s.saveButton.focus({preventScroll: true});
+    }
+  }
+
+  /** Add one Save button beside each native attachment download control. */
+  function injectSaveButtons() {
+    for (const card of document.querySelectorAll(MESSAGE_ATTACHMENT_CARD)) {
+      const source = messageAttachment(card);
+      if (!source || source.download.parentElement.querySelector('.sf-save-attachment')) continue;
+      // Use SOGo's attachment class so the native hover background applies.
+      const save = nextcloudButton('Save to Nextcloud', () => {
+        const current = messageAttachment(card);
+        if (current) open(save, {save: current});
+      }, 'sg-icon-button sf-save-attachment');
+      save.setAttribute('aria-haspopup', 'dialog');
+      save.setAttribute('aria-expanded', 'false');
+      sampleTheme(save, [[source.download.querySelector('md-icon'), 'color', '--sf-save-icon-color']]);
+      source.download.after(save);
+    }
+  }
+
+  /** Add integration controls to rendered SOGo views. */
   function inject() {
     if (active && (!active.root.isConnected || !active.trigger.isConnected || (active.input && !active.input.isConnected))) close();
     for (const nav of document.querySelectorAll(NAV)) {
       if (nav.querySelector('.sf-nav')) continue;
-      const b = nextcloudButton('Files', () => open(b), 'sf-nav');
+      const b = nextcloudButton('Files', () => open(b), 'md-icon-button sf-nav');
       b.setAttribute('aria-expanded', 'false');
       // Place after the mail icon when available; fallback to beginning of group.
       const mail = [...nav.children].find(n => n.querySelector('md-icon')?.textContent.trim() === 'email');
@@ -1419,14 +1783,15 @@
       const b = nextcloudButton('Attach from Files', () => {
         // SOGo can render a fresh input while leaving this toolbar in place.
         const currentInput = parent.querySelector(INPUT);
-        if (currentInput) open(b, currentInput);
-      }, 'sf-attach');
+        if (currentInput) open(b, {input: currentInput});
+      }, 'md-icon-button sf-attach');
       b.setAttribute('aria-expanded', 'false');
       b.setAttribute('aria-haspopup', 'dialog');
       const paperclip = parent.querySelector('label[for="fileInput"] md-icon');
       sampleTheme(b, [[paperclip, 'color', '--sf-attach-icon-color']]);
       parent.append(b);
     }
+    injectSaveButtons();
   }
   // Avoid running on every DOM mutation synchronously; SOGo re-renders Angular views.
   let scheduled = false;
@@ -1451,7 +1816,8 @@
     if (!active || e.key !== 'Escape') return;
     e.preventDefault();
     e.stopPropagation();
-    if (active.shareDialog.open) closeShareForm(active, true);
+    if (active.folderDialog?.open) closeFolderForm(active, true);
+    else if (active.shareDialog.open) closeShareForm(active, true);
     else if (active.rowMenu) closeRowMenu(active, true);
     else if (!active.input && NARROW.matches && active.drawerOpen) {
       setSidebarOpen(active, false);
@@ -1461,7 +1827,7 @@
   // Close the overlay when choosing a native SOGo module.
   document.addEventListener('click', e => {
     const target = e.target;
-    if (!active || active.input || !(target instanceof Element) || !target.closest(NAV) || target.closest('.sf-nav')) return;
+    if (!active || active.input || active.save || !(target instanceof Element) || !target.closest(NAV) || target.closest('.sf-nav')) return;
     if (target.closest('a') === active.hostModule?.link && !e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey) {
       // The selected native module is already mounted under Files, including any unsaved state.
       e.preventDefault();
