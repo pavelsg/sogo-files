@@ -13,9 +13,15 @@ Use **Gallery view** in the Files tab or attachment picker to browse the current
 folder as cards. Gallery shows thumbnails when Nextcloud can generate them, and
 uses file and folder icons for other entries. **List view** returns to the table
 in the same folder. In List view, use the three-dot menu beside an entry to
-download it or create a sharing link. In the attachment picker, choose **Attach**
+download it or create a sharing link. In the Files tab, **Share link** opens a
+dialog where you can set the expiry and optional password, then copy the link.
+In the attachment picker, choose **Attach**
 from the List menu or directly from a Gallery card. You can also double-click
-a file in either view to attach it to the draft.
+a file in either view to attach it to the draft. In the attachment picker's List
+view, choose **Share link** from the three-dot menu. Set the expiry and optional
+password in the sharing dialog, then choose **Create and insert link** to add a
+read-only public link to the draft. HTML messages display the filename as the
+link text. Plain-text messages include the name and URL.
 
 ## Authentication and account linking
 

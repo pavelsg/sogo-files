@@ -161,6 +161,7 @@
     const s = active;
     active = null;
     closeRowMenu(s);
+    closeShareForm(s);
     s.listRequest?.abort();
     for (const request of s.treeRequests ?? []) request.abort();
     s.root.remove();
@@ -329,15 +330,20 @@
     status.setAttribute('role', 'status');
     status.setAttribute('aria-live', 'polite');
     const body = el('div', undefined, 'sf-body');
-    const shareBox = el('div', undefined, 'sf-share');
-    shareBox.hidden = true;
+    const shareDialog = el('dialog', undefined, 'sf-share-dialog');
+    shareDialog.setAttribute('aria-labelledby', 'sf-share-dialog-title');
+    shareDialog.setAttribute('aria-modal', 'true');
     const layoutContext = input ? 'picker' : 'workspace';
     const s = {
-      root, trigger, input, account, controls, crumbs, status, body, shareBox,
+      root, trigger, input, account, controls, crumbs, status, body, shareDialog,
       path: '/', view: 'all', tag: null, seq: 0, busy: false, limit: 0, connected: false,
       layoutContext, itemLayout: layoutPreferences[layoutContext], items: null, listSort: null
     };
     body.addEventListener('scroll', () => closeRowMenu(s, true));
+    shareDialog.addEventListener('cancel', event => {
+      event.preventDefault();
+      closeShareForm(s, true);
+    });
     s.layoutSwitch = createLayoutSwitch(s);
     if (closePicker) {
       header.append(title, account, closePicker);
@@ -346,7 +352,7 @@
       const locationBar = el('div', undefined, 'sf-picker-location');
       const refreshButton = iconButton('Refresh', 'refresh', () => refresh(s));
       locationBar.append(crumbs, s.layoutSwitch, refreshButton);
-      root.append(toolbar, controls, locationBar, status, shareBox, body);
+      root.append(toolbar, controls, locationBar, status, body);
     } else {
       const surface = el('div', undefined, 'sf-surface');
       const drawer = iconButton('Browse file views', 'menu', () => setSidebarOpen(s, !s.drawerOpen), 'sf-drawer-button');
@@ -356,11 +362,12 @@
       composeSidebar(s);
       title.classList.add('sf-screen-reader');
       header.append(drawer, crumbs, s.layoutSwitch, controls);
-      surface.append(header, status, shareBox, body);
+      surface.append(header, status, body);
       root.append(title, s.sidebar, surface);
       breadcrumbs(s);
       styleFromHost(s);
     }
+    root.append(shareDialog);
     const composer = input?.closest('#mailEditor');
     if (input && !composer) return;
     (composer || document.body).append(root);
@@ -586,6 +593,7 @@
   /** Load the connection and show either file browsing or a link to account settings. */
   async function refresh(s) {
     closeRowMenu(s);
+    closeShareForm(s);
     const version = ++s.seq;
     s.listRequest?.abort();
     s.listRequest = null;
@@ -602,7 +610,6 @@
       s.controls.replaceChildren();
       s.items = null;
       s.body.replaceChildren();
-      s.shareBox.hidden = true;
       if (s.views) {
         resetTree(s);
         for (const control of s.views.querySelectorAll('button')) control.disabled = !s.connected;
@@ -785,8 +792,7 @@
     s.items = null;
     const isTagIndex = view === 'tags' && !tag;
     s.layoutSwitch.hidden = isTagIndex;
-    s.shareBox.hidden = true;
-    s.shareBox.replaceChildren();
+    closeShareForm(s);
     s.body.replaceChildren();
     s.body.setAttribute('aria-busy', 'true');
     breadcrumbs(s);
@@ -902,10 +908,14 @@
   }
 
   /** Create the download and sharing controls available for this entry. */
-  function secondaryActions(s, item) {
+  function secondaryActions(s, item, canShare) {
     const actions = [];
     if (item.type !== 'directory') actions.push(downloadLink(item));
-    if (!s.input) actions.push(button('Share link', () => shareForm(s, item)));
+    if (canShare) actions.push(button('Share link', event => {
+      const returnFocus = s.rowMenu?.trigger ?? event.currentTarget;
+      closeRowMenu(s);
+      shareForm(s, item, returnFocus);
+    }));
     return actions;
   }
 
@@ -950,8 +960,8 @@
     menu.id = 'sf-row-menu';
     menu.setAttribute('role', 'menu');
     menu.setAttribute('aria-label', `Actions for ${item.name}`);
-    const actions = secondaryActions(s, item);
-    const attach = s.input ? attachmentButton(s, item, true) : null;
+    const actions = secondaryActions(s, item, true);
+    const attach = s.input && item.type !== 'directory' ? attachmentButton(s, item, true) : null;
     if (attach) actions.push(attach);
     for (const control of actions) {
       const downloadsFile = control instanceof HTMLAnchorElement;
@@ -959,17 +969,14 @@
       control.prepend(materialIcon(icon));
       control.setAttribute('role', 'menuitem');
       control.tabIndex = -1;
-      control.addEventListener('click', () => {
-        if (downloadsFile) {
+      if (downloadsFile) {
+        control.addEventListener('click', () => {
           // Let the browser activate the download before removing its link.
           setTimeout(() => {
             if (s.rowMenu?.menu === menu) closeRowMenu(s, true);
           }, 0);
-        } else if (control !== attach) {
-          closeRowMenu(s);
-          s.shareBox.querySelector('input')?.focus();
-        }
-      });
+        });
+      }
       menu.append(control);
     }
     menu.addEventListener('keydown', event => {
@@ -1066,7 +1073,7 @@
         if (s.input) bindEntryDoubleClick(row, () => attachFile(s, item));
       }
       const actions = el('td', undefined, 'sf-actions');
-      if (!s.input || !dir) actions.append(rowMenuButton(s, item));
+      actions.append(rowMenuButton(s, item));
       row.append(name, el('td', size(item.size)), el('td', humanDate(item.modified)), actions);
       return {item, row};
     });
@@ -1167,7 +1174,7 @@
       const details = [size(item.size), humanDate(item.modified)].filter(Boolean);
       if (details.length) card.append(el('p', details.join(' · '), 'sf-gallery-details'));
       const actions = el('div', undefined, 'sf-gallery-actions');
-      for (const control of secondaryActions(s, item)) {
+      for (const control of secondaryActions(s, item, !s.input)) {
         const label = control.textContent;
         const icon = control instanceof HTMLAnchorElement ? 'file_download' : 'link';
         control.setAttribute('aria-label', label);
@@ -1187,40 +1194,135 @@
     }
     return gallery;
   }
-  /** Present the public-link form for the selected file or folder. */
-  function shareForm(s, item) {
-    s.shareBox.hidden = false;
+
+  /** Find the editable message body belonging to the current picker. */
+  function draftLinkTarget(s) {
+    const draft = s.root.parentElement;
+    const plain = draft?.querySelector('textarea.plain-text[name="content"]');
+    if (plain && !plain.readOnly && !plain.disabled) return {node: plain};
+
+    const editable = draft?.querySelector('sg-ckeditor .ck-editor__editable');
+    const editor = editable?.ckeditorInstance;
+    if (editor?.state === 'ready' && !editor.isReadOnly && editable.getClientRects().length) {
+      return {node: editable, editor};
+    }
+    return null;
+  }
+
+  /** Insert a link at the draft caret without replacing selected text. */
+  function insertDraftLink(s, target, name, url) {
+    const current = draftLinkTarget(s);
+    if (current?.node !== target.node || current.editor !== target.editor) return false;
+    const {node, editor} = target;
+    if (editor) {
+      // Build the link as a DOM node so filenames stay text, including HTML metacharacters.
+      const link = el('a', name);
+      link.href = url;
+      link.title = name;
+      const view = editor.data.processor.toView(link.outerHTML);
+      const fragment = editor.data.toModel(view);
+      editor.model.change(writer => {
+        writer.setSelection(editor.model.document.selection.getLastPosition());
+        editor.model.insertContent(fragment);
+      });
+    } else {
+      const offset = node.selectionEnd;
+      const before = offset > 0 && node.value[offset - 1] !== '\n' ? '\n' : '';
+      const after = offset < node.value.length && node.value[offset] !== '\n' ? '\n' : '';
+      node.setRangeText(`${before}${name}: ${url}${after}`, offset, offset, 'end');
+      node.dispatchEvent(new Event('input', {bubbles: true}));
+    }
+    return true;
+  }
+
+  /** Dismiss sharing settings and return focus to the entry when requested. */
+  function closeShareForm(s, restoreFocus = false) {
+    const {shareDialog, shareTrigger} = s;
+    if (shareDialog.open) shareDialog.close();
+    shareDialog.replaceChildren();
+    s.shareTrigger = null;
+    if (restoreFocus && shareTrigger?.isConnected) shareTrigger.focus({preventScroll: true});
+  }
+
+  /** Present the selected item's sharing settings and handle link creation. */
+  function shareForm(s, item, trigger) {
+    if (s.input && s.busy) return;
+    closeShareForm(s);
+    s.shareTrigger = trigger;
     const version = s.seq;
-    const box = s.shareBox;
-    box.replaceChildren(el('strong', `Create public read-only link for ${item.name}`), el('p', 'Anyone with the link can access the file until expiry, subject to Nextcloud policy. Use a password for sensitive files.'));
+    const {shareDialog} = s;
+    const content = el('div', undefined, 'sf-share-dialog-body');
+    const actions = el('div', undefined, 'sf-share-dialog-actions');
+    const feedback = el('p');
+    feedback.setAttribute('role', 'status');
+    const report = (message, error = false) => {
+      if (feedback.isConnected) setStatus(feedback, message, error);
+      else tell(s, message, error);
+    };
     const daysLabel = el('label', 'Expires in days ');
     const days = el('input'); days.type = 'number'; days.min = '1'; days.max = '30'; days.required = true; days.value = '7';
     daysLabel.append(days);
     const pwLabel = el('label', 'Password (optional) ');
     const pw = el('input'); pw.type = 'password'; pw.maxLength = 256; pw.autocomplete = 'new-password';
     pwLabel.append(pw);
-    const submit = button('Create link', async () => {
-      if (!days.reportValidity() || submit.disabled) return;
+    const submit = button(s.input ? 'Create and insert link' : 'Create link', async () => {
+      if (!days.reportValidity() || submit.disabled || (s.input && s.busy)) return;
+      const target = s.input ? draftLinkTarget(s) : null;
+      if (s.input && !target) {
+        report('The draft editor is unavailable. Return to the message body and reopen the picker.', true);
+        return;
+      }
       submit.disabled = true;
+      if (s.input) s.busy = true;
+      report('Creating link…');
       try {
         const result = await call('/share', 'POST', {path:item.path, days:Number(days.value), password:pw.value || null});
-        if (typeof result?.url !== 'string' || !result.url) throw new Error(SHARE_OUTCOME_UNKNOWN);
+        if (typeof result?.url !== 'string') throw new Error(SHARE_OUTCOME_UNKNOWN);
+        const url = new URL(result.url);
+        if (url.protocol !== 'https:' || url.username || url.password) throw new Error(SHARE_OUTCOME_UNKNOWN);
         if (!valid(s) || version !== s.seq) return;
-        if (!box.contains(submit)) { tell(s, 'Link created. Manage it in Nextcloud if needed.'); return; }
-        const input = el('input'); input.type = 'text'; input.readOnly = true; input.value = result.url;
+        if (!shareDialog.contains(submit)) { tell(s, 'Link created. Manage it in Nextcloud if needed.'); return; }
+        let inserted = false;
+        if (target) {
+          try { inserted = insertDraftLink(s, target, item.name, url.href); }
+          catch (_) { /* A successful share is still available to copy if the editor rejects it. */ }
+        }
+        if (inserted) {
+          close();
+          if (target.editor) target.editor.editing.view.focus();
+          else target.node.focus();
+          return;
+        }
+        const input = el('input'); input.type = 'text'; input.readOnly = true; input.value = url.href;
+        input.setAttribute('aria-label', 'Share URL');
         const copy = button('Copy link', async () => {
-          try { await navigator.clipboard.writeText(input.value); tell(s, 'Link copied.'); }
-          catch (_) { input.focus(); input.select(); tell(s, 'Select and copy the link manually.'); }
+          try { await navigator.clipboard.writeText(input.value); report('Link copied.'); }
+          catch (_) { input.focus(); input.select(); report('Select and copy the link manually.'); }
         });
-        box.replaceChildren(el('strong', 'Share link created'), input, copy, button('Done', () => { box.hidden = true; box.replaceChildren(); }));
-        tell(s, 'Manage or revoke this link in Nextcloud.');
+        const done = button('Done', () => closeShareForm(s, true));
+        content.replaceChildren(el('strong', 'Share link created'), input, feedback);
+        actions.replaceChildren(copy, done);
+        input.focus();
+        report(target ? 'Link created. Copy it to add it to your draft.' : 'Manage or revoke this link in Nextcloud.', Boolean(target));
       } catch (e) {
         const detail = e instanceof TypeError || e instanceof SyntaxError ? SHARE_OUTCOME_UNKNOWN : e.message;
-        if (version === s.seq) tell(s, detail, true);
+        if (version === s.seq) report(detail, true);
       }
-      finally { pw.value = ''; submit.disabled = false; }
+      finally {
+        pw.value = '';
+        submit.disabled = false;
+        if (s.input) s.busy = false;
+      }
     }, 'sf-primary');
-    box.append(daysLabel, pwLabel, submit, button('Cancel', () => { pw.value=''; box.hidden=true; box.replaceChildren(); }));
+    content.append(el('strong', `Create public read-only link for ${item.name}`), el('p', 'Anyone with the link can access this item until the link expires, subject to Nextcloud policy. Use a password for sensitive files.'), daysLabel, pwLabel);
+    const cancel = button('Cancel', () => closeShareForm(s, true));
+    const title = el('h2', 'Share link', 'sf-share-dialog-title');
+    title.id = 'sf-share-dialog-title';
+    content.append(feedback);
+    actions.append(cancel, submit);
+    shareDialog.append(title, content, actions);
+    shareDialog.showModal();
+    days.focus();
   }
   /**
    * Hand one file to the native uploader for this draft.
@@ -1349,7 +1451,8 @@
     if (!active || e.key !== 'Escape') return;
     e.preventDefault();
     e.stopPropagation();
-    if (active.rowMenu) closeRowMenu(active, true);
+    if (active.shareDialog.open) closeShareForm(active, true);
+    else if (active.rowMenu) closeRowMenu(active, true);
     else if (!active.input && NARROW.matches && active.drawerOpen) {
       setSidebarOpen(active, false);
       active.drawer.focus();

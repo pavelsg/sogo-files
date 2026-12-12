@@ -457,11 +457,40 @@ md-icon.sf-preferences-icon { display: grid; place-items: center; }
 }
 
 .sf-muted { color: var(--sf-muted); padding: 8px; }
-.sf-share { padding: 12px 20px; background: #eceff1; max-height: 40%; overflow: auto; }
-.sf-share label { display: inline-flex; align-items: center; margin: 4px 12px 4px 0; gap: 6px; flex-wrap: wrap; }
-.sf-share input { border: 1px solid #b0bec5; padding: 8px; border-radius: 3px; max-width: 100%; }
-.sf-share input[type="text"] { width: min(600px, 100%); }
-.sf-share input[type="number"] { width: 65px; }
+.sf-panel .sf-share-dialog {
+  width: min(440px, calc(100% - 32px));
+  max-height: calc(100% - 32px);
+  padding: 0;
+  border: 0;
+  border-radius: 4px;
+  background: var(--sf-bg);
+  color: var(--sf-fg);
+  box-shadow: 0 12px 32px #0005;
+}
+.sf-share-dialog::backdrop { background: #0006; }
+.sf-share-dialog-title {
+  margin: 0;
+  padding: 14px 16px;
+  background: var(--sf-accent);
+  color: var(--sf-accent-text, #fff);
+  font-size: 20px;
+  font-weight: 500;
+}
+.sf-share-dialog-body { display: grid; gap: 12px; padding: 16px; overflow-wrap: anywhere; }
+.sf-share-dialog-body p { margin: 0; }
+.sf-share-dialog-body label { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.sf-share-dialog-body input {
+  max-width: 100%;
+  padding: 8px;
+  border: 1px solid var(--sf-border);
+  border-radius: 3px;
+  background: var(--sf-bg);
+  color: inherit;
+}
+.sf-share-dialog-body input[type="text"] { width: 100%; }
+.sf-share-dialog-body input[type="number"] { width: 65px; }
+.sf-share-dialog-body input[type="password"] { flex: 1; min-width: 120px; }
+.sf-share-dialog-actions { display: flex; justify-content: flex-end; flex-wrap: wrap; gap: 8px; padding: 8px 16px 16px; }
 .sf-attachment-note { font-size: 12px; margin: 5px; max-width: 260px; }
 
 .sf-panel .sf-screen-reader {

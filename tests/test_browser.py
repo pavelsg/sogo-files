@@ -199,6 +199,8 @@ def test_browser_workflow(share_failure: str):
         playwright.expect(actions).to_be_hidden()
         more.click()
         actions.get_by_role('menuitem', name='Share link').click()
+        dialog = page.get_by_role('dialog', name='Share link', exact=True)
+        playwright.expect(dialog.get_by_label('Expires in days')).to_be_focused()
         def fail_share_once(route):
             """Simulate a lost confirmation after the browser submits a share."""
             if share_failure == 'connection-reset':
@@ -207,13 +209,17 @@ def test_browser_workflow(share_failure: str):
                 route.fulfill(status=502, content_type='text/html', body='<h1>Bad Gateway</h1>')
 
         page.route(BASE + '/SOGo/files-api/share', fail_share_once, times=1)
-        page.get_by_role('button',name='Create link').click()
-        playwright.expect(page.get_by_role('status')).to_have_text(
+        dialog.get_by_role('button', name='Create link', exact=True).click()
+        playwright.expect(dialog.get_by_role('status')).to_have_text(
             'Nextcloud may have created the link. Check sharing settings in Nextcloud before retrying.'
         )
-        page.get_by_role('button',name='Create link').click()
-        playwright.expect(page.locator('.sf-share input[type=text]')).to_have_value('https://cloud.example.test/s/share')
+        dialog.get_by_role('button', name='Create link', exact=True).click()
+        playwright.expect(dialog.get_by_label('Share URL')).to_have_value('https://cloud.example.test/s/share')
+        playwright.expect(dialog.get_by_role('button', name='Copy link')).to_be_visible()
         assert state['share']['days'] == 7
+        dialog.get_by_role('button', name='Done').click()
+        playwright.expect(dialog).to_be_hidden()
+        playwright.expect(more).to_be_focused()
         page.get_by_role('navigation', name='File path').get_by_role('button', name='All files').click()
         playwright.expect(page.get_by_role('button', name='Documents', exact=True)).to_have_count(1)
         page.get_by_role('button', name='Files', exact=True).click()
@@ -488,7 +494,7 @@ def test_files_list_overflow_supports_keyboard_and_outside_dismissal(sidebar_pag
 
 @pytest.mark.parametrize('over_limit', [False, True], ids=['attachable', 'over-limit'])
 def test_picker_list_places_download_and_attach_in_overflow(sidebar_page, over_limit):
-    """Keep both actions in the row menu and enforce the attachment limit."""
+    """Keep file and folder actions in the row menus and enforce the attachment limit."""
     page, _ = sidebar_page
     attachment_requests = []
 
@@ -514,14 +520,20 @@ def test_picker_list_places_download_and_attach_in_overflow(sidebar_page, over_l
 
     playwright.expect(row.get_by_role('button', name='Attach', exact=True)).to_have_count(0)
     playwright.expect(row.get_by_role('link', name='Download')).to_have_count(0)
-    playwright.expect(table.get_by_role('button', name='More actions for Documents')).to_have_count(0)
+    table.get_by_role('button', name='More actions for Documents').click()
+    folder_actions = picker.get_by_role('menu', name='Actions for Documents')
+    playwright.expect(folder_actions.get_by_role('menuitem')).to_have_text(['Share link'])
+    page.keyboard.press('Escape')
     more.click()
-    playwright.expect(actions.get_by_role('menuitem')).to_have_text(['Download', 'Attach'])
+    playwright.expect(actions.get_by_role('menuitem')).to_have_text(['Download', 'Share link', 'Attach'])
     download = actions.get_by_role('menuitem', name='Download')
+    share = actions.get_by_role('menuitem', name='Share link')
     attach = actions.get_by_role('menuitem', name='Attach')
     assert parse_qs(urlsplit(download.get_attribute('href')).query)['path'] == ['/root.txt']
     playwright.expect(download).to_be_focused()
     page.keyboard.press('ArrowDown')
+    playwright.expect(share).to_be_focused()
+    page.keyboard.press('End')
     playwright.expect(attach).to_be_focused()
     page.keyboard.press('Enter')
 
@@ -537,6 +549,282 @@ def test_picker_list_places_download_and_attach_in_overflow(sidebar_page, over_l
     playwright.expect(picker).to_have_count(0)
     playwright.expect(draft.locator('#attached > div')).to_have_text('root.txt:7')
     assert attachment_requests == ['/root.txt']
+
+
+@pytest.mark.parametrize('gallery', [False, True], ids=['list', 'gallery'])
+def test_files_share_dialog_restores_listing_and_focus(sidebar_page, gallery):
+    """Dismiss the Files sharing dialog without submitting or leaving the listing."""
+    page, queries = sidebar_page
+    share_endpoint = BASE + '/SOGo/files-api/share'
+    requests = []
+    page.on('request', lambda request: requests.append(request.method) if request.url == share_endpoint else None)
+    page.goto(BASE + '/Mail')
+    page.get_by_role('button', name='Files', exact=True).click()
+    files = page.get_by_role('region', name='Nextcloud files')
+    if gallery:
+        files.get_by_role('button', name='Gallery view').click()
+        listing = files.get_by_role('list', name='Files gallery')
+        card = listing.get_by_role('listitem').filter(has_text='root.txt')
+        card.hover()
+        trigger = card.get_by_role('button', name='Share link')
+        trigger.click()
+    else:
+        listing = files.get_by_role('table')
+        trigger = listing.get_by_role('button', name='More actions for root.txt')
+        trigger.click()
+        files.get_by_role('menuitem', name='Share link', exact=True).click()
+
+    dialog = page.get_by_role('dialog', name='Share link', exact=True)
+    assert dialog.evaluate("node => node.matches('dialog:modal')")
+    playwright.expect(dialog.get_by_label('Expires in days')).to_be_focused()
+    playwright.expect(dialog.get_by_role('button', name='Create link', exact=True)).to_be_enabled()
+    page.keyboard.press('Escape')
+    playwright.expect(dialog).to_be_hidden()
+    playwright.expect(trigger).to_be_focused()
+    playwright.expect(listing.get_by_text('root.txt', exact=True)).to_be_visible()
+    assert queries == [(None, '/', None)]
+    assert requests == []
+
+
+def open_picker_share_dialog(picker: 'playwright.Locator', name: str) -> 'playwright.Locator':
+    """Open the List share dialog for a named row."""
+    picker.get_by_role('button', name=f'More actions for {name}', exact=True).click()
+    picker.get_by_role('menu', name=f'Actions for {name}', exact=True).get_by_role(
+        'menuitem', name='Share link', exact=True
+    ).click()
+    return picker.page.get_by_role('dialog', name='Share link', exact=True)
+
+
+def mount_plain_draft(draft: 'playwright.Locator') -> 'playwright.Locator':
+    """Add the native plain-text field and record its input notifications."""
+    draft.evaluate("""draft => {
+      draft.style.display = 'block';
+      const field = document.createElement('textarea');
+      field.className = 'plain-text';
+      field.name = 'content';
+      field.value = 'Hello selected world';
+      field.setSelectionRange(6, 14);
+      field.addEventListener('input', () => { draft.dataset.inputValue = field.value; });
+      draft.prepend(field);
+    }""")
+    return draft.locator('textarea.plain-text[name="content"]')
+
+
+@pytest.mark.parametrize('dismissal', ['Cancel', 'Escape'])
+def test_picker_share_dialog_closes_only_itself_and_restores_row_focus(sidebar_page, dismissal):
+    """Cancel the share without writing, losing the folder or closing the picker."""
+    page, queries = sidebar_page
+    share_endpoint = BASE + '/SOGo/files-api/share'
+    requests = []
+    page.on('request', lambda request: requests.append(request.method) if request.url == share_endpoint else None)
+    page.goto(BASE + '/Mail')
+    draft = page.locator('#mailEditor')
+    field = mount_plain_draft(draft)
+    draft.get_by_role('button', name='Attach from Files').click()
+    picker = draft.get_by_role('dialog', name='Attach from Nextcloud')
+    picker.get_by_role('table').get_by_role('button', name='Documents', exact=True).click()
+    filename = 'photo & layout.png'
+    more = picker.get_by_role('button', name=f'More actions for {filename}', exact=True)
+    dialog = open_picker_share_dialog(picker, filename)
+
+    playwright.expect(dialog).to_be_visible()
+    playwright.expect(dialog).to_have_attribute('aria-modal', 'true')
+    assert dialog.evaluate("node => node.matches('dialog:modal') && Boolean(node.closest('.sf-picker'))")
+    playwright.expect(dialog.get_by_role('heading', name='Share link', exact=True)).to_be_visible()
+    playwright.expect(dialog.get_by_role('button')).to_have_count(2)
+    playwright.expect(dialog.get_by_role('button', name='Create and insert link', exact=True)).to_be_enabled()
+    days = dialog.get_by_label('Expires in days')
+    playwright.expect(days).to_be_focused()
+    playwright.expect(days).to_have_value('7')
+    days.fill('12')
+    if dismissal == 'Escape':
+        page.keyboard.press('Escape')
+    else:
+        dialog.get_by_role('button', name='Cancel', exact=True).click()
+
+    playwright.expect(dialog).to_be_hidden()
+    playwright.expect(picker).to_be_visible()
+    playwright.expect(more).to_be_focused()
+    playwright.expect(picker.get_by_role('table').get_by_text(filename, exact=True)).to_be_visible()
+    playwright.expect(field).to_have_value('Hello selected world')
+    assert queries == [(None, '/', None), (None, '/Documents', None)]
+    assert requests == []
+
+
+def test_picker_list_inserts_share_link_into_ckeditor(sidebar_page):
+    """Create a protected share and send the filename link to the native editor model."""
+    page, _ = sidebar_page
+    requests = []
+    share_url = 'https://cloud.example.test/s/share-link'
+    filename = 'photo & layout.png'
+
+    def serve_share(route: 'playwright.Route') -> None:
+        """Record the selected item and options before returning its public URL."""
+        assert route.request.method == 'POST'
+        requests.append(route.request.post_data_json)
+        route.fulfill(json={'url': share_url, 'id': '123'})
+
+    page.route(BASE + '/SOGo/files-api/share', serve_share)
+    page.goto(BASE + '/Mail')
+    draft = page.locator('#mailEditor')
+    draft.evaluate("""draft => {
+      draft.style.display = 'block';
+      const host = document.createElement('sg-ckeditor');
+      const editable = document.createElement('div');
+      editable.className = 'ck-editor__editable';
+      editable.contentEditable = 'true';
+      editable.textContent = 'Existing draft';
+      const position = {};
+      let selectionSet = false;
+      editable.ckeditorInstance = {
+        state: 'ready', isReadOnly: false,
+        data: {
+          processor: {toView(html) {
+            const template = document.createElement('template');
+            template.innerHTML = html;
+            return template.content;
+          }},
+          toModel(view) { return view; }
+        },
+        model: {
+          document: {selection: {getLastPosition() { return position; }}},
+          change(edit) { edit({setSelection(target) { selectionSet = target === position; }}); },
+          insertContent(fragment) {
+            if (!selectionSet) throw new Error('Insertion must use the original selection end');
+            editable.append(fragment);
+          }
+        },
+        editing: {view: {focus() { editable.focus(); }}}
+      };
+      host.append(editable);
+      draft.prepend(host);
+    }""")
+    draft.get_by_role('button', name='Attach from Files').click()
+    picker = draft.get_by_role('dialog', name='Attach from Nextcloud')
+    picker.get_by_role('table').get_by_role('button', name='Documents', exact=True).click()
+    dialog = open_picker_share_dialog(picker, filename)
+    days = dialog.get_by_label('Expires in days')
+    playwright.expect(days).to_have_value('7')
+    days.fill('12')
+    dialog.get_by_label('Password (optional)').fill('fixture password')
+    dialog.get_by_role('button', name='Create and insert link', exact=True).click()
+
+    playwright.expect(dialog).to_be_hidden()
+    playwright.expect(picker).to_have_count(0)
+    editable = draft.locator('sg-ckeditor .ck-editor__editable')
+    link = editable.get_by_role('link', name=filename, exact=True)
+    playwright.expect(link).to_have_attribute('href', share_url)
+    playwright.expect(link).to_have_attribute('title', filename)
+    playwright.expect(editable).to_contain_text('Existing draft')
+    playwright.expect(editable).to_be_focused()
+    playwright.expect(draft.locator('#attached > div')).to_have_count(0)
+    assert requests == [{'path': f'/Documents/{filename}', 'days': 12, 'password': 'fixture password'}]
+
+
+def test_picker_list_inserts_folder_share_into_plain_draft(sidebar_page):
+    """Insert a folder link at the plain-text selection end and notify SOGo."""
+    page, _ = sidebar_page
+    share_url = 'https://cloud.example.test/s/shared-folder'
+    requests = []
+
+    def serve_share(route: 'playwright.Route') -> None:
+        """Return the public URL of the selected folder."""
+        requests.append(route.request.post_data_json)
+        route.fulfill(json={'url': share_url, 'id': '123'})
+
+    page.route(BASE + '/SOGo/files-api/share', serve_share)
+    page.goto(BASE + '/Mail')
+    draft = page.locator('#mailEditor')
+    field = mount_plain_draft(draft)
+    draft.get_by_role('button', name='Attach from Files').click()
+    picker = draft.get_by_role('dialog', name='Attach from Nextcloud')
+    dialog = open_picker_share_dialog(picker, 'Documents')
+    dialog.get_by_role('button', name='Create and insert link', exact=True).click()
+
+    expected = f'Hello selected\nDocuments: {share_url}\n world'
+    playwright.expect(dialog).to_be_hidden()
+    playwright.expect(picker).to_have_count(0)
+    playwright.expect(field).to_have_value(expected)
+    playwright.expect(draft).to_have_attribute('data-input-value', expected)
+    assert requests == [{'path': '/Documents', 'days': 7, 'password': None}]
+
+
+def test_picker_list_share_requires_an_editor_before_creating_a_link(sidebar_page):
+    """Avoid creating a share when the native editor disappears before submission."""
+    page, _ = sidebar_page
+    requests = []
+
+    def record_share(route: 'playwright.Route') -> None:
+        """Record any unexpected write after the editor has been removed."""
+        requests.append(route.request.method)
+        route.fulfill(json={'url': 'https://cloud.example.test/s/unexpected', 'id': '123'})
+
+    page.route(BASE + '/SOGo/files-api/share', record_share)
+    page.goto(BASE + '/Mail')
+    draft = page.locator('#mailEditor')
+    field = mount_plain_draft(draft)
+    draft.get_by_role('button', name='Attach from Files').click()
+    picker = draft.get_by_role('dialog', name='Attach from Nextcloud')
+    dialog = open_picker_share_dialog(picker, 'root.txt')
+    field.evaluate('field => field.remove()')
+    dialog.get_by_role('button', name='Create and insert link', exact=True).click()
+
+    playwright.expect(dialog.get_by_role('status')).to_contain_text(re.compile('draft editor', re.IGNORECASE))
+    assert requests == []
+
+
+def test_picker_list_share_rejects_an_http_link(sidebar_page):
+    """Keep an insecure share response out of the draft."""
+    page, _ = sidebar_page
+    page.route(BASE + '/SOGo/files-api/share', lambda route: route.fulfill(
+        json={'url': 'http://cloud.example.test/s/insecure', 'id': '123'}
+    ))
+    page.goto(BASE + '/Mail')
+    draft = page.locator('#mailEditor')
+    field = mount_plain_draft(draft)
+    draft.get_by_role('button', name='Attach from Files').click()
+    picker = draft.get_by_role('dialog', name='Attach from Nextcloud')
+    dialog = open_picker_share_dialog(picker, 'root.txt')
+    with page.expect_response(BASE + '/SOGo/files-api/share'):
+        dialog.get_by_role('button', name='Create and insert link', exact=True).click()
+
+    playwright.expect(dialog.get_by_role('status')).to_contain_text('Nextcloud may have created the link.')
+    playwright.expect(field).to_have_value('Hello selected world')
+    playwright.expect(draft).not_to_have_attribute('data-input-value', re.compile('.+'))
+
+
+def test_picker_list_share_does_not_insert_after_original_draft_is_discarded(sidebar_page):
+    """Hold the share response until one draft is closed and another is present."""
+    page, _ = sidebar_page
+    pending = []
+    share_endpoint = BASE + '/SOGo/files-api/share'
+    page.route(share_endpoint, pending.append)
+    page.goto(BASE + '/Mail')
+    draft = page.locator('#mailEditor')
+    field = mount_plain_draft(draft)
+    draft.get_by_role('button', name='Attach from Files').click()
+    picker = draft.get_by_role('dialog', name='Attach from Nextcloud')
+    dialog = open_picker_share_dialog(picker, 'root.txt')
+    submit = dialog.get_by_role('button', name='Create and insert link', exact=True)
+    with page.expect_request(share_endpoint):
+        submit.click()
+    playwright.expect(submit).to_be_disabled()
+    draft.evaluate("""draft => {
+      const replacement = draft.cloneNode(true);
+      replacement.querySelector('.sf-picker').remove();
+      replacement.querySelector('textarea').value = 'Different draft';
+      window.discardedComposer = draft;
+      draft.replaceWith(replacement);
+    }""")
+    playwright.expect(dialog).to_be_hidden()
+    playwright.expect(picker).to_have_count(0)
+
+    with page.expect_response(share_endpoint) as response:
+        pending[0].fulfill(json={'url': 'https://cloud.example.test/s/late', 'id': '123'})
+    response.value.finished()
+    page.evaluate('() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))')
+    playwright.expect(field).to_have_value('Different draft')
+    assert page.evaluate('window.discardedComposer.querySelector("textarea").value') == 'Hello selected world'
 
 
 def test_attachment_picker_matches_native_composer_theme(sidebar_page):
