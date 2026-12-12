@@ -1,259 +1,105 @@
-# SOGo Files integration
+# Nextcloud Files for SOGo
 
-Adds a Files tab to SOGo 5.12.4 and an **Attach from Files** action in the composer. The Files sidebar uses SOGo’s theme and offers All files, Personal files, Recent, Favorites, Shares, Team folders, Tags, and an expandable Folder tree. Users connect their Nextcloud account with Login Flow v2, browse directories, download files, create sharing links, and attach files to messages. Nextcloud enforces file permissions and sharing policy. SOGo uploads attachments to the selected draft and sends mail through its existing transport.
+**Preview and attach Nextcloud files without leaving your SOGo draft.**
 
-Recent lists up to 100 files and empty folders from the last 14 days. It uses
-upload and modification activity where the server supports it, with a
-modified-date fallback. Team folders lists the group mounts visible to the
-linked user when the Nextcloud Team folders app is enabled. Tags lists visible
-system tags. Shares lists existing incoming, outgoing, and public-link shares
-as file entries.
+Choose **Attach from Files** to send a copy without saving it to your computer first.
+To keep control of access, create an expiring link in the **Files** tab and paste it
+into your message. You can revoke the link later in Nextcloud.
 
-Select a filename in the Files tab or attachment picker to inspect it before
-downloading or attaching it. Common UTF-8 text files are shown as plain text up
-to 256 KiB. Images, PDFs, and other documents use Nextcloud’s generated image
-preview when the server has a preview provider for that format. Generated
-previews are limited to 4 MiB. Downloading and attaching still use the
-original file.
+The integration works with SOGo 5.12.4's existing composer and mail transport.
+Nextcloud enforces file permissions and sharing policies.
 
-## Authentication and account linking
+[Try it locally](#try-it-locally) · [Check compatibility](#compatibility-and-requirements) · [Install](docs/installation.md)
 
-The browser calls `/SOGo/files-api/` on the SOGo origin. The native `0xHIGHFLYxSOGo` cookie is scoped to `/SOGo/`. On each Files API request the bridge sends only this cookie to `/SOGo/so/` on the listener configured by `SOGO_INTERNAL_ORIGIN`. It sets the WebObjects origin headers from `PUBLIC_ORIGIN`, the browser-facing HTTPS origin. It accepts a 302 only when the redirect resolves to a single full mailbox under `/SOGo/so/` on that public origin. The bridge never follows that redirect. The anonymous sign-in page does not authorize the API.
+![Choosing a Nextcloud file from the SOGo composer](docs/images/composer.png)
 
-The packaged SOGo 5.12.4-1.2 fixture reproduced the mailbox redirect for two native SQL logins with the same local part and different domains. A signed-out request returned the login page, and the exact pre-logout cookie stopped authorizing requests after native logout. Separate sessions for the same mailbox received distinct cookies. The adapter depends on these web UI semantics. Re-run the packaged probe when upgrading SOGo. SOGo remains responsible for session expiry and invalidation. The fixture invalidated cookies with the packaged `sogo-tool expire-sessions` action. A one-minute `SOGoSessionTimeout` setting by itself still accepted the idle cookie after 70 seconds, and the packaged cleanup cron entry ships commented. Verify that native SOGo session cleanup is scheduled before enabling the bridge.
+## Features
 
-**Deployment assumptions**
+- **Browse files** in personal and team folders, or open Favorites, Recent and Shares.
+- **Check the contents** of text files, images and supported documents before attaching them.
+- **Share a read-only link** with an expiration date and optional password, subject to Nextcloud policy.
+- **Connect accounts with different usernames** through Nextcloud Login Flow v2.
 
-- SOGo uses native web login with full mailbox addresses and leaves URL username encryption disabled. A custom authentication or URL format requires a new compatibility check.
-- Each primary SOGo mailbox owns one Nextcloud connection. Compose identities and auxiliary IMAP accounts have no effect on that connection. Each user can authorize any Nextcloud account they control on the configured server. SOGo mailbox, Nextcloud login name, and Nextcloud internal user ID can all differ. WebDAV uses the internal ID. The Files tab shows that ID.
-- The bridge runs one worker. Pending Login Flow v2 tokens are held in memory and scoped to the SOGo session that started the flow. A restart cancels pending flows. The dedicated MySQL database retains established links.
-- A full mailbox address is the storage owner. Before reassigning an address, revoke the predecessor's Nextcloud grant and remove the saved row while the mailbox is inaccessible. Prefer using **Disconnect** before deprovisioning. If that is unavailable, an authorized database operator can delete the row whose `owner` is the full SOGo mailbox from the `sogo_files_accounts` table in the configured MySQL database and revoke the grant in Nextcloud separately. Apply this same check before reopening access after a database restore that predates deprovisioning.
+![Browsing Nextcloud in the SOGo Files tab](docs/images/files.png)
 
-## Tagged releases
+See the [user guide](docs/features.md) for account linking, sidebar views and preview limits.
 
-Push a new `vX.Y.Z` tag on a commit containing the release workflow.
-Publishing waits for **Python, MariaDB and Chromium** and **Packaged SOGo
-session probe** to pass on the tagged commit. GitHub provides the source
-tar.gz and the release attaches `sogo-files-release.json`. Use a new version
-for corrections to a published release. Deployment is a separate operator action.
+## Try it locally
 
-Open the version's GitHub Release and inspect the attached manifest. The JSON
-fields are `tag`, `commit_sha` and `sogo_files_release_sha256`. Record the
-intended tag, full lowercase commit SHA and approved deployment digest. The
-digest covers the five deployed files listed below. GitHub can regenerate the
-compressed archive for the same commit.
-
-On the operator machine, set `APPROVED_TAG`, `APPROVED_COMMIT` and
-`APPROVED_DIGEST` from that record. Run these commands from a trusted directory
-using curl, jq and CPython 3.12. They check the tag on GitHub, download the
-source by immutable commit, and verify the release metadata and extracted files.
-
-```sh
-set -eu
-: "${APPROVED_TAG:?}" "${APPROVED_COMMIT:?}" "${APPROVED_DIGEST:?}"
-repo=pavelsg/sogo-files
-workdir=$(mktemp -d)
-cd "$workdir"
-curl -fsSL "https://api.github.com/repos/$repo/commits/refs%2Ftags%2F$APPROVED_TAG" -o commit.json
-jq -e --arg sha "$APPROVED_COMMIT" '.sha == $sha' commit.json >/dev/null
-curl -fsSL "https://github.com/$repo/releases/download/$APPROVED_TAG/sogo-files-release.json" -o release.json
-jq -e --arg tag "$APPROVED_TAG" --arg sha "$APPROVED_COMMIT" --arg digest "$APPROVED_DIGEST" \
-  '.tag == $tag and .commit_sha == $sha and .sogo_files_release_sha256 == $digest' release.json >/dev/null
-curl -fsSL "https://github.com/$repo/archive/$APPROVED_COMMIT.tar.gz" -o source.tar.gz
-python3.12 -I -m tarfile --extract source.tar.gz unpacked --filter data
-set -- "$workdir"/unpacked/*
-test "$#" -eq 1
-test -d "$1"
-
-python3.12 -I - "$1" "$APPROVED_DIGEST" <<'PY'
-import hashlib
-import sys
-from pathlib import Path
-
-root = Path(sys.argv[1])
-files = (
-    "backend/app.py",
-    "backend/sogo_session.py",
-    "backend/store.py",
-    "frontend/files.css",
-    "frontend/files.js",
-)
-hashes = [hashlib.sha256((root / name).read_bytes()).hexdigest() for name in files]
-digest = hashlib.sha256("\n".join(hashes).encode("ascii")).hexdigest()
-if digest != sys.argv[2]:
-    raise SystemExit("Extracted files do not match the approved deployment digest")
-PY
-
-sogo_files_release_dir=$1
-sogo_files_release_sha256=$APPROVED_DIGEST
-printf 'sogo_files_release_dir=%s\nsogo_files_release_sha256=%s\n' \
-  "$sogo_files_release_dir" "$sogo_files_release_sha256"
-```
-
-The verifier hashes each file's raw bytes in the order shown, then hashes the
-five lowercase ASCII hex digests joined by four newline characters, with no
-trailing newline. Set the Ansible variables `sogo_files_release_dir` and
-`sogo_files_release_sha256` to the printed source root and approved digest.
-The role verifies the files again before installing the native systemd service.
-
-## Native deployment
-
-Install the bridge where it can reach the trusted SOGo listener, the configured
-MySQL or MariaDB server, and an HTTPS Nextcloud installation with Login Flow v2.
-The example Nginx configuration connects to the bridge over a local Unix socket.
-
-1. Provision a dedicated database and service login. Scope the login to the
-   bridge's source address and its database. The bridge creates the
-   `sogo_files_accounts` table on startup, so the login needs schema creation
-   and read/write access within that database.
-2. Stage a release at `/opt/sogo-files/current`. Create `.venv` there with
-   CPython 3.12 and run `.venv/bin/python -m pip install -r requirements.txt`
-   from the release directory to install the pinned runtime dependencies. Create the
-   `sogo-files` system user and `sogo-files-proxy` group, or adapt the example
-   unit to your service identities. Ensure the Nginx worker can traverse the
-   socket directory by granting it membership in the proxy group. Restrict
-   that group to the bridge and trusted proxy processes.
-3. Create `/etc/sogo-files/service.env` with ownership `root:root` and mode
-   `0600`. The source archive excludes environment files, including
-   `.env.example`. Use the example below and replace the placeholders.
-   Set `NEXTCLOUD_URL` to the canonical Nextcloud HTTPS base URL,
-   including any base path. Set `PUBLIC_ORIGIN` to the browser-facing SOGo
-   HTTPS origin, without a path. Set `SOGO_INTERNAL_ORIGIN` if the SOGo
-   listener differs from the default below. Set `MYSQL_DSN` and generate a separate
-   `CREDENTIAL_KEY` as described below.
-
-   ```dotenv
-   NEXTCLOUD_URL=https://cloud.example.com
-   PUBLIC_ORIGIN=https://mail.example.com
-   SOGO_INTERNAL_ORIGIN=http://127.0.0.1:20000
-   MYSQL_DSN="mysql://sogo_files:REPLACE_WITH_DATABASE_PASSWORD@db.example.com:3306/sogo_files?tls=verify-identity"
-   CREDENTIAL_KEY=REPLACE_WITH_GENERATED_FERNET_KEY
-   ATTACHMENT_MAX_BYTES=15728640
-   ```
-
-4. Install [the systemd unit](deploy/sogo-files.service.example) as
-   `/etc/systemd/system/sogo-files.service`, then reload systemd and start the
-   service. The example runs one worker on `/run/sogo-files/api.sock`.
-5. Add [the Nginx location](deploy/nginx-files.conf.example) to the server
-   block that handles the public SOGo origin. It forwards the SOGo cookie and
-   strips the API prefix for the bridge. Check the configuration with
-   `nginx -t` before reloading. Restart Nginx if you changed its worker's group
-   membership.
-6. Run [the frontend installer](deploy/install-frontend.sh) with permission
-   to write SOGo's resource directory. It defaults to
-   `/usr/share/GNUstep/SOGo/WebServerResources` and accepts a different
-   directory as its first argument. Merge [the script setting](deploy/sogo.conf.example)
-   into the current SOGo configuration and restart SOGo. Serve `files.css`
-   alongside `files.js`. If you version the asset path for caching, update the
-   script path in SOGo to match.
-
-`SOGO_INTERNAL_ORIGIN` defaults to `http://127.0.0.1:20000`. Set it to the
-scheme and host of a listener you trust with SOGo session cookies. A port and
-trailing slash are optional. The bridge appends `/SOGo/so/` itself. HTTP
-requires a literal loopback IP address, such as `127.0.0.1` or `[::1]`.
-For a separate host, use HTTPS, for example `https://sogo.example.com:8443`.
-The listener's certificate must be valid for that host and trusted by HTTPX.
-
-`MYSQL_DSN` is a `mysql://` URI with a percent-encoded password and an explicit
-port. Use `?tls=verify-identity` for server verification, with an optional
-`&ca=/absolute/path.pem` for a private CA. Use `?tls=disabled` only for an
-explicitly trusted local or private transport. Generate the Fernet key from
-the release's virtual environment:
-
-```sh
-/opt/sogo-files/current/.venv/bin/python -c 'from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())'
-```
-
-With a disposable setup, verify that an anonymous request to
-`/SOGo/files-api/status` returns HTTP 401. Sign in to two SOGo mailboxes and
-link independently named Nextcloud accounts. Verify file and directory
-browsing, breadcrumbs, downloaded bytes, and creation and revocation of a
-sharing link. Compare a received MIME attachment with the original file
-from both inline and popup compose. Leave enough room below SOGo and SMTP
-message limits for MIME encoding when setting `ATTACHMENT_MAX_BYTES`. The bridge
-limits concurrent attachment buffers based on this setting and returns HTTP
-503 when capacity is busy. Ordinary downloads stream separately.
-
-On disconnect, the bridge clears the local binding and attempts to revoke the Nextcloud app password. If Nextcloud cannot confirm revocation, the Files tab points the user to Nextcloud security settings. Public shares have their own lifecycle and can be managed in Nextcloud.
-
-## Backup and recovery
-
-Schedule a logical backup of the bridge database with your MySQL or MariaDB
-backup tooling. Back up the Fernet key separately from the database, and
-protect both backups. Restore the database and its dedicated login to an
-isolated server and verify that the bridge can decrypt an authorized test
-binding with the recovered key. Reconcile departed and reassigned mailbox
-owners before exposing restored data to users. Revoking a grant in Nextcloud
-also invalidates any copy of that grant held in a backup.
-
-## Local browser preview
-
-Start the disposable SOGo instance from the checkout with Docker Compose.
+From the repository root, start the disposable preview with Docker Compose.
 
 ```sh
 docker compose -f dev/compose.yml up --build -d --wait
 ```
 
-Open [local SOGo](http://127.0.0.1:8784/) and sign in as
-`alex@one.test` with password `testPasswordForDocker`. Open the Nextcloud
-icon in the toolbar to browse the sample files. To try the picker, open
-**Mail**, create a draft, and choose **Attach from Files**.
+1. Open [local SOGo](http://127.0.0.1:8784/) and sign in as
+   `alex@one.test` with password `testPasswordForDocker`.
+2. Select the Nextcloud icon in the toolbar to browse sample files.
+3. Open **Mail**, create a draft and choose **Attach from Files**.
+   Preview a file, attach it and check that it appears in the draft.
 
-The fixture runs the packaged SOGo UI, the Files API from this checkout,
-and an isolated mail server. The linked Nextcloud account uses sample files,
-including text, PNG, and PDF. Attachment uploads stay in the local draft.
-Outbound mail is disabled.
-
-Reload the page after editing `frontend/`. The bridge automatically reloads
-after Python changes in `backend/` and `dev/`. Restarting the instance resets
-its demo account and mail data. To stop it and remove the fixture, run
-`docker compose -f dev/compose.yml down`.
-
-## Local verification
-
-Use CPython 3.12 and the pinned test dependencies. The Python suite uses mocked
-upstreams. Supply an empty disposable MySQL or MariaDB database to exercise
-real persistence.
+The preview runs packaged SOGo and the local Files API with simulated Nextcloud
+data and an isolated mail server. Outbound mail is disabled. Restarting resets
+the demo account and mail data. To remove the preview, run
 
 ```sh
-python3.12 -m venv .venv
-. .venv/bin/activate
-python -m pip install -r requirements-test.txt
-python -m pytest -q
+docker compose -f dev/compose.yml down
 ```
 
-```sh
-docker compose up -d --wait mariadb
-SOGO_FILES_TEST_MYSQL_DSN='mysql://sogo_files:local-fixture-only@127.0.0.1:53306/sogo_files?tls=disabled' \
-  python -m pytest -q
-docker compose down
-node --check frontend/files.js
+## How it works
+
+The integration adds JavaScript and CSS to the existing SOGo interface and runs
+a separate Python service. You can keep your SOGo package and mail transport
+without maintaining a source fork.
+
+```mermaid
+flowchart LR
+    UI["SOGo in the browser"] -->|Files API| Bridge["Python bridge"]
+    Bridge -->|Session check| SOGo["SOGo server"]
+    Bridge -->|WebDAV and OCS| NC["Nextcloud"]
+    Bridge -->|Encrypted credentials| DB["MySQL or MariaDB"]
+    UI -->|Draft upload| SOGo
+    SOGo -->|Send| SMTP["Existing mail transport"]
 ```
 
-The [packaged SOGo probe](tests/packaged_sogo/README.md) starts its own MariaDB
-and runs independently of the Compose database. The browser fixture uses
-Playwright and a mock SOGo composer. Run it with `RUN_BROWSER_TESTS=1` and
-`CHROMIUM_PATH` pointing to Chromium. It verifies the file-input handoff.
-Verify the real Angular upload and received MIME contents separately.
+The bridge checks the SOGo session on every request. Nextcloud enforces file
+permissions and sharing rules. For attachments, the browser fetches the original
+through the bridge and hands it to SOGo's uploader for the selected draft.
 
-GitHub Actions runs the Python, MariaDB and Chromium tests and the packaged
-SOGo probe. To refresh the dependency pins, update the corresponding
-`.in` file and regenerate the runtime pins before the test pins.
+## Compatibility and requirements
 
-```sh
-uv pip compile --python-version 3.12 --universal --upgrade requirements.in -o requirements.txt
-uv pip compile --python-version 3.12 --universal --upgrade requirements-test.in -o requirements-test.txt
-```
+- **SOGo 5.12.4** tested with native web login, full mailbox addresses and URL
+  username encryption disabled. Verify that native session cleanup is scheduled.
+- **Nextcloud** over HTTPS with Login Flow v2. Each primary SOGo mailbox can
+  link one account on the configured server.
+- **Bridge** running CPython 3.12 with one worker, a dedicated MySQL or MariaDB
+  database and a reverse proxy on the public SOGo HTTPS origin.
 
-The Dockerfile builds a development image. The default listener works when the
-bridge container shares SOGo's network namespace. For separate containers or
-hosts, set `SOGO_INTERNAL_ORIGIN` to a trusted HTTPS listener reachable from
-the bridge container. Keep `PUBLIC_ORIGIN` set to the URL users visit.
+For custom authentication or a different SOGo version, check the
+[session assumptions](docs/architecture.md) and run the [packaged probe](tests/packaged_sogo/README.md)
+against your target version before deployment.
 
-## Upstream references
+## Installation
 
-- [SOGo 5.12.4 root action](https://github.com/Alinto/sogo/blob/SOGo-5.12.4/UI/MainUI/SOGoRootPage.m#L704-L727)
-- [SOGo custom JavaScript and content policy](https://www.sogo.nu/files/docs/SOGoInstallationGuide.html)
-- [Nextcloud Login Flow v2 and app password revocation](https://docs.nextcloud.com/server/stable/developer_manual/client_apis/LoginFlow/index.html)
-- [Nextcloud WebDAV](https://docs.nextcloud.com/server/stable/developer_manual/client_apis/WebDAV/basic.html)
-- [Nextcloud OCS Share API](https://docs.nextcloud.com/server/stable/developer_manual/client_apis/OCS/ocs-share-api.html)
+[Verify a release](docs/releases.md), provision the database and configure the
+bridge. The [native installation guide](docs/installation.md) covers systemd,
+Nginx, SOGo frontend assets and checks with a real Nextcloud account.
+
+## Documentation
+
+| Task | Guide |
+| --- | --- |
+| Browse, attach or share files | [Using Files](docs/features.md) |
+| Review authentication and data flow | [Architecture](docs/architecture.md) |
+| Install and validate the service | [Installation](docs/installation.md) |
+| Reassign mailboxes, back up or restore data | [Operations](docs/operations.md) |
+| Verify or publish a release | [Releases](docs/releases.md) |
+
+## Development and testing
+
+See [Contributing](CONTRIBUTING.md) to run the Python, MariaDB and Chromium
+tests, work on the preview or update dependencies.
+
+## License
+
+[MIT](LICENSE)
