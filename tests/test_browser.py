@@ -812,9 +812,8 @@ def test_save_received_attachment_in_new_nextcloud_folder(sidebar_page):
     playwright.expect(picker.get_by_role('navigation', name='File path')).to_contain_text(name)
     assert requests == []
     picker.get_by_role('button', name='Save here', exact=True).click()
-    feedback = picker.get_by_role('status').filter(has_text='Saved')
-    playwright.expect(feedback).to_contain_text('receipt.pdf')
-    playwright.expect(feedback).to_contain_text(destination)
+    playwright.expect(picker).to_have_count(0)
+    playwright.expect(icon).to_be_focused()
     assert requests == [('GET', 'GET'), (f'{destination}/receipt.pdf', payload)]
 
 
@@ -836,10 +835,12 @@ def test_save_received_attachment_without_a_mime_filename(sidebar_page):
     ))
     page.route(re.compile(re.escape(BASE + '/SOGo/files-api/upload?')), upload_attachment)
     viewer = mount_received_attachment_cards(page)
-    attachment_card(viewer, 'untitled-6').get_by_role('button', name='Save to Nextcloud', exact=True).click()
+    icon = attachment_card(viewer, 'untitled-6').get_by_role('button', name='Save to Nextcloud', exact=True)
+    icon.click()
     picker = page.get_by_role('dialog', name='Save to Nextcloud', exact=True)
     picker.get_by_role('button', name='Save here', exact=True).click()
-    playwright.expect(picker.get_by_role('status').filter(has_text='Saved')).to_contain_text('untitled-6')
+    playwright.expect(picker).to_have_count(0)
+    playwright.expect(icon).to_be_focused()
     assert writes == [('/untitled-6', body)]
 
 

@@ -379,7 +379,7 @@
         const footer = el('footer', undefined, 'sf-save-footer');
         s.saveStatus = el('div', undefined, 'sf-save-status');
         s.saveStatus.setAttribute('role', 'status');
-        s.saveButton = button('Save here', () => s.saved ? close() : saveAttachment(s), 'sf-primary');
+        s.saveButton = button('Save here', () => saveAttachment(s), 'sf-primary');
         s.saveButton.disabled = true;
         const filename = el('p', save.name, 'sf-save-filename');
         footer.append(filename, s.saveButton, s.saveStatus);
@@ -687,7 +687,7 @@
         s.newFolderButton = button('New folder', () => openFolderForm(s), 'sf-folder-action');
         s.controls.append(s.newFolderButton);
         if (!s.uploadLimit) setStatus(s.saveStatus, 'Uploading to Nextcloud is unavailable.', true);
-        else if (!s.saved) setStatus(s.saveStatus, '');
+        else setStatus(s.saveStatus, '');
       } else if (!s.input) {
         s.newFolderButton = button('New folder', () => openFolderForm(s), 'sf-folder-action');
         s.controls.append(s.newFolderButton, iconButton('Refresh', 'refresh', () => refresh(s)));
@@ -735,7 +735,7 @@
     }
     if (s.save) {
       s.refreshButton.disabled = Boolean(s.saving);
-      s.saveButton.disabled = !s.saved && (!s.items || !s.uploadLimit || Boolean(s.creatingFolder || s.saving));
+      s.saveButton.disabled = !s.items || !s.uploadLimit || Boolean(s.creatingFolder || s.saving);
     }
   }
 
@@ -1731,22 +1731,19 @@
       writing = true;
       setStatus(s.saveStatus, `Saving to ${path}…`);
       await uploadToFolder(path, source.name, file, request.signal);
-      if (!valid(s)) return;
-      s.saved = true;
-      s.saveButton.textContent = 'Done';
-      setStatus(s.saveStatus, `Saved ${source.name} to ${path}.`);
     } catch (e) {
       if (!valid(s)) return;
       const detail = e instanceof TypeError || e instanceof SyntaxError
         ? writing ? UPLOAD_OUTCOME_UNKNOWN : 'Could not read the attachment from SOGo. Try again.'
         : e.message;
       setStatus(s.saveStatus, detail, true);
+      return;
     } finally {
       s.saving = false;
       s.saveRequest = null;
-      updateFolderControls(s);
-      if (valid(s) && s.saved) s.saveButton.focus({preventScroll: true});
+      if (valid(s)) updateFolderControls(s);
     }
+    if (valid(s)) close();
   }
 
   /** Add one Save button beside each native attachment download control. */
