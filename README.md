@@ -9,6 +9,15 @@ linked user when the Nextcloud Team folders app is enabled. Tags lists visible
 system tags. Shares lists existing incoming, outgoing, and public-link shares
 as file entries.
 
+In the Files tab or **Attach from Files**, click the magnifying glass beside
+the folder path and type part of a filename. Search covers all accessible
+files by default. Inside a folder, select **This folder** to include only
+that folder and its subfolders. List and Gallery show the parent path for
+each match. Use the **Previous page** and **Next page** arrows to browse
+50 results at a time. Changing the query or folder scope returns you to
+page one. The back arrow beside the search field or **Escape** returns
+you to the previous view.
+
 Use **Gallery view** in the Files tab or attachment picker to browse the current
 folder as cards. Gallery shows thumbnails when Nextcloud can generate them, and
 uses file and folder icons for other entries. **List view** returns to the table

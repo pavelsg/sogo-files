@@ -12,7 +12,7 @@ from cryptography.fernet import Fernet
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
 
-from backend.app import create_app, filter_report, parse_listing, parse_search_results
+from backend.app import create_app, filename_search, filter_report, parse_listing, parse_search_results
 from backend.sogo_session import validate_internal_origin
 from backend.store import AccountStore
 
@@ -29,6 +29,7 @@ ORIGIN = 'https://mail.example.test'
 ROOT = '/nextcloud/remote.php/dav/files/alice/'
 TEAM_ROOT = '/nextcloud/remote.php/dav/groupfolders/alice/'
 DAV_NS = {'d': 'DAV:', 'oc': 'http://owncloud.org/ns', 'nc': 'http://nextcloud.org/ns'}
+FIRST_RESULT = './/d:limit/{https://github.com/icewind1991/SearchDAV/ns}firstresult'
 
 
 def xml_entry(path, directory=False, size='7', status='200 OK', *, properties=''):
@@ -354,6 +355,143 @@ def test_tags_index_includes_only_visible_tags_with_numeric_ids(setup):
     assert request.headers['depth'] == '1'
 
 
+def test_filename_search_escapes_literals_and_dav_scope() -> None:
+    """Encode each scope segment once and keep XML and LIKE characters literal."""
+    body = filename_search('me@home', '/A & B/#100%/', ' Résumé & <name>_50% ')
+    search = ElementTree.fromstring(body)
+    assert search.findtext('.//d:scope/d:href', namespaces=DAV_NS) == '/files/me%40home/A%20%26%20B/%23100%25/'
+    assert search.findtext('.//d:scope/d:depth', namespaces=DAV_NS) == 'infinity'
+    assert search.find('.//d:like/d:prop/d:displayname', DAV_NS) is not None
+    assert search.findtext('.//d:like/d:literal', namespaces=DAV_NS) == r'%Résumé & <name>\_50\%%'
+    assert search.findtext('.//d:not/d:eq/d:literal', namespaces=DAV_NS) == 'httpd/unix-directory'
+    assert search.findtext('.//d:limit/d:nresults', namespaces=DAV_NS) == '51'
+    assert search.findtext(FIRST_RESULT, namespaces=DAV_NS) == '0'
+
+
+@pytest.mark.parametrize('bad_page', [None, False, True, 0, -1, 1.5, '2', 42_949_673])
+def test_filename_search_validates_page(bad_page: object) -> None:
+    """Reject invalid page values independently of HTTP query parsing."""
+    with pytest.raises(HTTPException) as failure:
+        filename_search('alice', '/', 'report', page=bad_page)
+    assert failure.value.status_code == 400
+
+
+@pytest.mark.parametrize('bad_query', [None, 42, '', '  ', 'a' * 256, 'a/b', 'a\\b', 'x\n', '\x00', '\uffff', '\ud800'])
+def test_filename_search_validates_fragment(bad_query: object) -> None:
+    """Reject invalid fragments even when called outside the HTTP adapter."""
+    with pytest.raises(HTTPException) as failure:
+        filename_search('alice', '/', bad_query)
+    assert failure.value.status_code == 400
+
+
+def test_search_restricts_results_to_matching_files_under_the_folder(setup) -> None:
+    """Discard wrong accounts, sibling paths, folders and nonmatching files."""
+    client, state, _ = setup
+    connect(client)
+    state['browse_upstream'] = lambda req: httpx.Response(207, content=listing(
+        xml_entry(ROOT + 'Docs/Sub/Report_A.pdf'),
+        xml_entry(ROOT + 'Docs/Report_A.pdf'),
+        xml_entry(ROOT + 'Docs/Report_A.pdf'),
+        xml_entry(ROOT + 'Docs/Report_A/', directory=True),
+        xml_entry(ROOT + 'Docs/ReportXA.pdf'),
+        xml_entry(ROOT + 'Docs-extra/Report_A.pdf'),
+        xml_entry(ROOT + 'Docs/%2E%2E/Report_A.pdf'),
+        xml_entry(ROOT + 'Docs/Report_B.pdf', status='403 Forbidden'),
+        xml_entry('/nextcloud/remote.php/dav/files/bob/Docs/Report_A.pdf'),
+    ))
+    response = client.get('/search', params={'q': ' report_ ', 'path': '/Docs/'})
+    assert response.status_code == 200, response.text
+    assert response.json()['path'] == '/Docs'
+    assert [item['path'] for item in response.json()['items']] == ['/Docs/Sub/Report_A.pdf', '/Docs/Report_A.pdf']
+    request = state['requests'][-1]
+    assert request.method == 'SEARCH' and str(request.url) == NC + '/remote.php/dav/'
+    search = ElementTree.fromstring(request.content)
+    assert search.findtext('.//d:scope/d:href', namespaces=DAV_NS) == '/files/alice/Docs/'
+
+
+@pytest.mark.parametrize('count', [0, 1, 49, 50, 51, 110])
+def test_search_first_page_boundaries(setup, count: int) -> None:
+    """Limit the default page to 50 and only signal more results with a lookahead."""
+    client, state, _ = setup
+    connect(client)
+    data = listing(*(xml_entry(ROOT + f'Docs/{i}.pdf') for i in range(count)))
+    state['browse_upstream'] = lambda req: httpx.Response(207, content=data)
+    result = client.get('/search', params={'q': '.pdf'}).json()
+    assert result['path'] == '/'
+    assert result['page'] == 1
+    assert result['hasNext'] is (count > 50)
+    assert [item['path'] for item in result['items']] == [f'/Docs/{i}.pdf' for i in range(min(count, 50))]
+
+
+def test_search_pages_preserve_identical_names_in_distinct_folders(setup) -> None:
+    """Keep the lookahead as the first item of the next page without skipping any files."""
+    client, state, _ = setup
+    connect(client)
+    paths = [f'Docs/{i}/report.pdf' for i in range(101)]
+    offsets = []
+
+    def upstream(req: httpx.Request) -> httpx.Response:
+        """Apply the exact DAV slice requested by the bridge."""
+        search = ElementTree.fromstring(req.content)
+        assert search.findtext('.//d:scope/d:href', namespaces=DAV_NS) == '/files/alice/Docs/'
+        assert search.findtext('.//d:limit/d:nresults', namespaces=DAV_NS) == '51'
+        offset = int(search.findtext(FIRST_RESULT, default='', namespaces=DAV_NS))
+        offsets.append(offset)
+        return httpx.Response(207, content=listing(*(xml_entry(ROOT + path) for path in paths[offset:offset + 51])))
+
+    state['browse_upstream'] = upstream
+    results = []
+    for page in (1, 2, 3):
+        response = client.get('/search', params={'q': 'report', 'path': '/Docs', 'page': page})
+        assert response.status_code == 200, response.text
+        data = response.json()
+        assert data['path'] == '/Docs'
+        assert data['page'] == page
+        assert data['hasNext'] is (page < 3)
+        results.extend(item['path'] for item in data['items'])
+    assert offsets == [0, 50, 100]
+    assert results == ['/' + path for path in paths]
+
+
+def test_search_accepts_last_page_and_rejects_invalid_pages_before_dav(setup) -> None:
+    """Constrain the upstream offset to the supported integer range."""
+    client, state, _ = setup
+    connect(client)
+    before = len(state['requests'])
+    for page in ('', 'invalid', '1.5', '0', '-1', '42949673'):
+        assert client.get('/search', params={'q': 'report', 'page': page}).status_code == 422
+    assert len(state['requests']) == before
+    state['browse_upstream'] = lambda req: httpx.Response(207, content=listing())
+    response = client.get('/search', params={'q': 'report', 'page': 42_949_672})
+    assert response.json() == {'path': '/', 'items': [], 'page': 42_949_672, 'hasNext': False}
+    search = ElementTree.fromstring(state['requests'][-1].content)
+    assert search.findtext(FIRST_RESULT, namespaces=DAV_NS) == '2147483550'
+
+
+def test_search_rejects_unlinked_sessions_and_invalid_inputs_before_dav(setup) -> None:
+    """Only valid, authenticated searches may issue a Nextcloud request."""
+    client, state, _ = setup
+    connect(client)
+    before = len(state['requests'])
+    assert client.get('/search?q=a', headers={'Cookie': ''}).status_code == 401
+    assert client.get('/search?q=a', headers=BOB).status_code == 409
+    assert client.get('/search').status_code == 422
+    assert client.get('/search', params={'q': ' '}).status_code == 400
+    assert client.get('/search', params={'q': 'abc', 'path': '/../bob'}).status_code == 400
+    assert len(state['requests']) == before
+
+
+@pytest.mark.parametrize(('upstream', 'expected'), [(401, 401), (403, 403), (429, 429), (501, 502), (207, 502)])
+def test_search_reports_upstream_errors(setup, upstream: int, expected: int) -> None:
+    """Do not treat invalid responses as empty searches or expose upstream bodies."""
+    client, state, _ = setup
+    connect(client)
+    state['browse_upstream'] = lambda req: httpx.Response(upstream, content=b'private response')
+    response = client.get('/search?q=abc')
+    assert response.status_code == expected
+    assert 'private response' not in response.text
+
+
 def test_recent_uses_account_scope_and_keeps_result_order(setup):
     """Recent is a bounded DAV search and keeps the server's activity order."""
     client, state, _ = setup
@@ -374,6 +512,8 @@ def test_recent_uses_account_scope_and_keeps_result_order(setup):
     assert search.findtext('.//d:scope/d:href', namespaces=DAV_NS).rstrip('/') == '/files/alice'
     assert search.findtext('.//d:scope/d:depth', namespaces=DAV_NS) == 'infinity'
     assert search.findtext('.//d:limit/d:nresults', namespaces=DAV_NS) == '100'
+    assert search.find(FIRST_RESULT, DAV_NS) is None
+    assert 'page' not in response.json() and 'hasNext' not in response.json()
     assert search.find('.//d:orderby/d:order/d:descending', DAV_NS) is not None
 
 

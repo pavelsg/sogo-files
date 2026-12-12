@@ -12,6 +12,7 @@ from tempfile import TemporaryFile
 from typing import Annotated, BinaryIO, Literal, NotRequired, TypedDict
 from urllib.parse import SplitResult, quote, unquote, urlsplit
 from xml.etree.ElementTree import Element, ParseError
+from xml.sax.saxutils import escape
 
 import httpx
 from defusedxml import ElementTree as ET
@@ -46,6 +47,10 @@ TEAM_PROPFIND = (
 ).encode()
 XML_HEADERS = {'Content-Type': 'application/xml; charset=utf-8'}
 RECENT_LIMIT = 100
+SEARCH_PAGE_SIZE = 50
+# Keep the offset and lookahead within signed 32-bit database limits.
+MAX_SEARCH_PAGE = (2**31 - 2) // SEARCH_PAGE_SIZE
+SEARCHDAV_NS = 'https://github.com/icewind1991/SearchDAV/ns'
 TAG_ID_PATTERN = r'[1-9][0-9]{0,18}'
 SHARED_MOUNTS = {'group', 'shared'}
 MAX_METADATA = 8 * 1024 * 1024
@@ -240,6 +245,53 @@ def filter_report(tag_id: int | None = None) -> bytes:
         f'<oc:filter-files {NAMESPACES}><d:prop>{FILE_PROPERTIES}</d:prop>'
         f'<oc:filter-rules>{rule}</oc:filter-rules></oc:filter-files>'
     ).encode()
+
+
+def filename_search(uid: str, path: str, query: str, page: int = 1) -> bytes:
+    """Build a bounded recursive DAV query for a literal filename fragment.
+
+    Args:
+        uid: Linked Nextcloud internal account ID.
+        path: Decoded absolute folder path relative to the account root.
+        query: Nonblank filename fragment up to 255 characters.
+        page: One-based page number. SearchDAV uses a zero-based offset.
+
+    Returns:
+        UTF-8 encoded WebDAV SEARCH request body.
+
+    Raises:
+        HTTPException: The account, path, query or page is invalid.
+    """
+    scope = encoded([check_segment(uid), *parts(path)])
+    if type(page) is not int or not 1 <= page <= MAX_SEARCH_PAGE:
+        fail(400, 'Invalid search page')
+    offset = (page - 1) * SEARCH_PAGE_SIZE
+    if (not isinstance(query, str) or not 1 <= len(query) <= 255 or not query.strip()
+            or re.search(r'[/\\\x00-\x1f\x7f\ud800-\udfff\ufffe\uffff]', query)):
+        fail(400, 'Enter a filename fragment of 1–255 characters without path separators or controls')
+    # DAV LIKE and XML have independent escaping rules. Only our outer % may match broadly.
+    literal = escape(query.strip().replace('%', r'\%').replace('_', r'\_'))
+    # File IDs cannot be sorted in Nextcloud DAV. Use sortable metadata to break name ties.
+    return f'''<d:searchrequest {NAMESPACES} xmlns:s="{SEARCHDAV_NS}">
+      <d:basicsearch>
+        <d:select><d:prop>{FILE_PROPERTIES}</d:prop></d:select>
+        <d:from><d:scope><d:href>/files/{scope}/</d:href><d:depth>infinity</d:depth></d:scope></d:from>
+        <d:where><d:and>
+          <d:like d:caseless="yes"><d:prop><d:displayname/></d:prop><d:literal>%{literal}%</d:literal></d:like>
+          <d:not><d:eq><d:prop><d:getcontenttype/></d:prop><d:literal>httpd/unix-directory</d:literal></d:eq></d:not>
+        </d:and></d:where>
+        <d:orderby>
+          <d:order><d:prop><d:displayname/></d:prop><d:ascending/></d:order>
+          <d:order><d:prop><d:creationdate/></d:prop><d:ascending/></d:order>
+          <d:order><d:prop><d:getlastmodified/></d:prop><d:ascending/></d:order>
+          <d:order><d:prop><oc:size/></d:prop><d:ascending/></d:order>
+        </d:orderby>
+        <d:limit>
+          <d:nresults>{SEARCH_PAGE_SIZE + 1}</d:nresults>
+          <s:firstresult>{offset}</s:firstresult>
+        </d:limit>
+      </d:basicsearch>
+    </d:searchrequest>'''.encode()
 
 
 def recent_search(uid: str, since: int, *, use_upload_time: bool) -> bytes:
@@ -456,6 +508,15 @@ class FileListing(TypedDict):
     path: str
     items: list[FileItem]
     tags: NotRequired[list[TagItem]]
+
+
+class SearchPage(TypedDict):
+    """Return one page of filename matches without assuming a total count."""
+
+    path: str
+    items: list[FileItem]
+    page: int
+    hasNext: bool
 
 
 def share_items(records: object, view: FileView, *, federated: bool = False) -> list[FileItem]:
@@ -874,6 +935,32 @@ def create_app(
             # Older versions of the optional app expose mounts through Files alone.
             return list_directory(cred, '/', FileView.TEAM_FOLDERS)
         return parse_team_folders(content, url)
+
+    @app.get('/search')
+    def search(
+        q: str,
+        path: str = '/',
+        page: Annotated[int, Query(ge=1, le=MAX_SEARCH_PAGE)] = 1,
+        user: str = Depends(identity),
+    ) -> SearchPage:
+        """Return a page of matching files and check for a subsequent page."""
+        path = canonical(path)
+        cred = account(user)
+        body = filename_search(cred.uid, path, q, page)
+        _, content = request('SEARCH', nc + DAV_ENDPOINT, cred, expected=(207,),
+                             headers=XML_HEADERS, content=body)
+        # Some servers apply different LIKE semantics or return extra entries.
+        prefix = path.rstrip('/') + '/'
+        fragment = q.strip().casefold()
+        items = [item for item in parse_search_results(content, root(cred))
+                 if item['type'] == 'file' and item['path'].startswith(prefix)
+                 and fragment in item['name'].casefold()]
+        return {
+            'path': path,
+            'items': items[:SEARCH_PAGE_SIZE],
+            'page': page,
+            'hasNext': page < MAX_SEARCH_PAGE and len(items) > SEARCH_PAGE_SIZE,
+        }
 
     @app.get('/list')
     def listing(

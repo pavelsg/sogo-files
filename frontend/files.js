@@ -53,6 +53,8 @@
   }
   // Filled 24px Material Icons from Google's material-design-icons repository (Apache-2.0).
   const ICONS = {
+    search: 'M15.5 14h-.79l-.28-.27C15.41 12.59 16 11.11 16 9.5 16 5.91 13.09 3 9.5 3S3 5.91 3 9.5 5.91 16 9.5 16c1.61 0 3.09-.59 4.23-1.57l.27.28v.79l5 4.99L20.49 19l-4.99-5zm-6 0C7.01 14 5 11.99 5 9.5S7.01 5 9.5 5 14 7.01 14 9.5 11.99 14 9.5 14z',
+    arrow_back: 'M20 11H7.83l5.59-5.59L12 4l-8 8 8 8 1.41-1.41L7.83 13H20v-2z',
     folder: 'M10 4H4c-1.1 0-1.99.9-1.99 2L2 18c0 1.1.9 2 2 2h16c1.1 0 2-.9 2-2V8c0-1.1-.9-2-2-2h-8l-2-2z',
     insert_drive_file: 'M6 2c-1.1 0-1.99.9-1.99 2L4 20c0 1.1.89 2 1.99 2H18c1.1 0 2-.9 2-2V8l-6-6H6zm7 7V3.5L18.5 9H13z',
     view_list: 'M3,14h4v-4H3V14z M3,19h4v-4H3V19z M3,9h4V5H3V9z M8,14h13v-4H8V14z M8,19h13v-4H8V19z M8,5v4h13V5H8z',
@@ -69,6 +71,7 @@
     folder_shared: 'M20 6h-8l-2-2H4c-1.1 0-1.99.9-1.99 2L2 18c0 1.1.9 2 2 2h16c1.1 0 2-.9 2-2V8c0-1.1-.9-2-2-2zm-5 3c1.1 0 2 .9 2 2s-.9 2-2 2-2-.9-2-2 .9-2 2-2zm4 8h-8v-1c0-1.33 2.67-2 4-2s4 .67 4 2v1z',
     label: 'M17.63 5.84C17.27 5.33 16.67 5 16 5L5 5.01C3.9 5.01 3 5.9 3 7v10c0 1.1.9 1.99 2 1.99L16 19c.67 0 1.27-.33 1.63-.84L22 12l-4.37-6.16z',
     account_tree: 'M22 11V3h-7v3H9V3H2v8h7V8h2v10h4v3h7v-8h-7v3h-2V8h2v3z',
+    chevron_left: 'M15.41 7.41L14 6l-6 6 6 6 1.41-1.41L10.83 12z',
     chevron_right: 'M10 6L8.59 7.41 13.17 12l-4.58 4.59L10 18l6-6z',
     menu: 'M3 18h18v-2H3v2zm0-5h18v-2H3v2zm0-7v2h18V6H3z',
     refresh: 'M17.65 6.35C16.2 4.9 14.21 4 12 4c-4.42 0-7.99 3.58-7.99 8s3.57 8 7.99 8c3.73 0 6.84-2.55 7.73-6h-2.08c-.82 2.33-3.04 4-5.65 4-3.31 0-6-2.69-6-6s2.69-6 6-6c1.66 0 3.14.69 4.22 1.78L13 11h7V4l-2.35 2.35z',
@@ -170,6 +173,7 @@
     if (!active) return;
     const s = active;
     active = null;
+    clearTimeout(s.search?.timer);
     closeRowMenu(s);
     closeShareForm(s);
     closeFolderForm(s);
@@ -365,13 +369,14 @@
       closeShareForm(s, true);
     });
     s.layoutSwitch = createLayoutSwitch(s);
+    if (!save) s.search = searchControls(s);
     if (closePicker) {
       header.append(title, account, closePicker);
       const toolbar = el('md-toolbar', undefined, 'sf-picker-toolbar');
       toolbar.append(header);
       const locationBar = el('div', undefined, 'sf-picker-location');
       s.refreshButton = iconButton('Refresh', 'refresh', () => refresh(s));
-      locationBar.append(crumbs);
+      locationBar.append(s.search?.location ?? crumbs);
       if (!save) locationBar.append(s.layoutSwitch);
       locationBar.append(s.refreshButton);
       root.append(toolbar, controls, locationBar, status, body);
@@ -402,11 +407,16 @@
       s.uploadStatus.setAttribute('role', 'status');
       composeSidebar(s);
       title.classList.add('sf-screen-reader');
-      header.append(drawer, crumbs, s.layoutSwitch, controls);
+      header.append(drawer, s.search.location, s.layoutSwitch, controls);
       surface.append(header, s.uploadStatus, status, body);
       root.append(title, s.sidebar, surface);
       breadcrumbs(s);
       styleFromHost(s);
+    }
+    if (s.search) {
+      const summary = el('div', undefined, 'sf-summary');
+      status.replaceWith(summary);
+      summary.append(status, s.search.pager.nav);
     }
     root.append(shareDialog);
     const composer = input?.closest('#mailEditor');
@@ -447,6 +457,90 @@
       group.append(control);
     }
     return group;
+  }
+
+  /** Swap the folder path for an inline search field, as in SOGo Mail. */
+  function searchControls(s) {
+    const location = el('div', undefined, 'sf-location');
+    const bar = el('div', undefined, 'sf-search');
+    bar.id = 'sf-file-search';
+    bar.setAttribute('role', 'search');
+    bar.hidden = true;
+    const field = el('input');
+    field.type = 'search';
+    field.setAttribute('aria-label', 'Search files');
+    field.autocomplete = 'off';
+    field.maxLength = 255;
+    const scope = el('select');
+    scope.setAttribute('aria-label', 'Search scope');
+    scope.append(new Option('All files', 'all'), new Option('This folder', 'folder'));
+    const toggle = iconButton('Search files', 'search', () => {
+      closeRowMenu(s);
+      setSearchOpen(s, true);
+      field.focus();
+    });
+    toggle.hidden = true;
+    toggle.setAttribute('aria-controls', bar.id);
+    toggle.setAttribute('aria-expanded', 'false');
+    const back = iconButton('Back to browsing', 'arrow_back', () => exitSearch(s));
+    field.addEventListener('input', () => loadListing(s, {debounce: true}));
+    field.addEventListener('keydown', event => {
+      if (event.key !== 'Enter' || event.isComposing) return;
+      event.preventDefault();
+      event.stopPropagation();
+      loadListing(s);
+    });
+    scope.addEventListener('change', () => {
+      field.placeholder = scope.value === 'folder' ? 'Search this folder by name' : 'Search all files by name';
+      if (field.value.trim()) loadListing(s);
+    });
+    bar.append(back, field, scope);
+    location.append(toggle, s.crumbs, bar);
+    return {location, toggle, bar, field, scope, timer: null, pager: searchPager(s)};
+  }
+
+  /** Navigate from the last successful page so a failed request can be retried. */
+  function searchPager(s) {
+    const nav = el('nav', undefined, 'sf-pages');
+    nav.setAttribute('aria-label', 'Search result pages');
+    nav.hidden = true;
+    const label = el('span');
+    label.setAttribute('aria-live', 'polite');
+    const previous = iconButton('Previous page', 'chevron_left', () => loadListing(s, {page: pager.page - 1}));
+    const next = iconButton('Next page', 'chevron_right', () => loadListing(s, {page: pager.page + 1}));
+    const pager = {nav, label, previous, next, page: 1, hasNext: false};
+    nav.append(previous, label, next);
+    return pager;
+  }
+
+  /** Disable both arrows during a request and hide navigation for a single page. */
+  function updatePager(pager, loading = false) {
+    pager.nav.hidden = pager.page === 1 && !pager.hasNext;
+    pager.label.textContent = `Page ${pager.page}`;
+    pager.previous.disabled = loading || pager.page === 1;
+    pager.next.disabled = loading || !pager.hasNext;
+  }
+
+  /** Keep the search controls and folder navigation mutually exclusive. */
+  function setSearchOpen(s, open) {
+    const {bar, toggle, field} = s.search;
+    bar.hidden = !open;
+    toggle.hidden = open || !s.connected;
+    toggle.setAttribute('aria-expanded', String(open));
+    s.crumbs.hidden = open;
+    if (!open) {
+      field.value = '';
+      s.search.pager.nav.hidden = true;
+    }
+    updateFolderControls(s);
+  }
+
+  /** Restore focus and avoid reloading an unchanged listing for an empty search. */
+  function exitSearch(s) {
+    const hadQuery = Boolean(s.search.field.value.trim());
+    setSearchOpen(s, false);
+    s.search.toggle.focus();
+    if (hadQuery) loadListing(s);
   }
 
   /** Update the navigation drawer and its disclosure control together. */
@@ -647,6 +741,11 @@
   /** Load the connection and show either file browsing or a link to account settings. */
   async function refresh(s) {
     if (s.saving) return;
+    if (s.search) {
+      clearTimeout(s.search.timer);
+      setSearchOpen(s, false);
+      s.search.toggle.hidden = true;
+    }
     closeRowMenu(s);
     closeShareForm(s);
     closeFolderForm(s);
@@ -724,7 +823,7 @@
 
   /** Offer folder actions only while a directory listing is available. */
   function updateFolderControls(s) {
-    const directory = FOLDER_VIEWS.includes(s.view);
+    const directory = FOLDER_VIEWS.includes(s.view) && (!s.search || s.search.bar.hidden);
     if (s.uploadButton) {
       s.uploadButton.hidden = !directory;
       s.uploadButton.disabled = !s.items || Boolean(s.uploading);
@@ -1015,34 +1114,81 @@
     }
   }
 
-  /** Replace the current listing and cancel navigation that can no longer be shown. */
-  async function browse(s, path = s.path, view = s.view, tag = s.tag) {
+  /** Explicit navigation exits search and establishes the new search scope. */
+  function browse(s, path = s.path, view = s.view, tag = s.tag) {
     if (!valid(s) || !s.connected || s.saving) return;
-    closeRowMenu(s);
-    const version = ++s.seq;
-    s.listRequest?.abort();
-    const request = new AbortController();
-    s.listRequest = request;
     s.view = view;
     s.path = path;
     s.tag = tag;
-    s.items = null;
-    updateFolderControls(s);
-    const isTagIndex = view === 'tags' && !tag;
-    s.layoutSwitch.hidden = isTagIndex;
-    closeShareForm(s);
-    closeFolderForm(s);
-    s.body.replaceChildren();
-    s.body.setAttribute('aria-busy', 'true');
+    if (s.search) {
+      setSearchOpen(s, false);
+      s.search.scope.hidden = path === '/';
+      s.search.scope.value = 'all';
+      s.search.field.placeholder = 'Search all files by name';
+    }
     breadcrumbs(s);
     updateSelection(s);
-    tell(s, 'Loading files…');
+    return loadListing(s);
+  }
+
+  /** Invalidate old results immediately, even while waiting for typing to stop. */
+  function loadListing(s, {debounce = false, page = null} = {}) {
+    if (!valid(s) || !s.connected || s.saving) return;
+    clearTimeout(s.search?.timer);
+    closeRowMenu(s);
+    const version = ++s.seq;
+    s.listRequest?.abort();
+    // Keep the previous page readable until its replacement arrives.
+    s.body.inert = page !== null;
+    if (page === null) {
+      s.items = null;
+      s.body.replaceChildren();
+      if (s.search) s.search.pager.nav.hidden = true;
+    } else {
+      updatePager(s.search.pager, true);
+    }
+    updateFolderControls(s);
+    const q = s.search?.field.value.trim() || '';
+    s.layoutSwitch.hidden = !q && s.view === 'tags' && !s.tag;
+    closeShareForm(s);
+    closeFolderForm(s);
+    s.body.setAttribute('aria-busy', 'true');
+    tell(s, q ? 'Searching…' : 'Loading files…');
+    if (q && debounce) {
+      s.search.timer = setTimeout(() => fetchListing(s, q, version), 300);
+      return;
+    }
+    return fetchListing(s, q, version, page);
+  }
+
+  /** Fetch results without replacing the location that Back should restore. */
+  async function fetchListing(s, q, version, page = null) {
+    if (!valid(s) || version !== s.seq) return;
+    const request = new AbortController();
+    s.listRequest = request;
+    const path = s.search?.scope.value === 'folder' ? s.path : '/';
     try {
-      const data = await list(path, view, tag, request.signal);
+      const params = new URLSearchParams({q, path});
+      if (page > 1) params.set('page', String(page));
+      const data = q
+        ? await call('/search?' + params, 'GET', undefined, request.signal)
+        : await list(s.path, s.view, s.tag, request.signal);
       if (!valid(s) || s.seq !== version) return;
+      if (q) {
+        const pager = s.search.pager;
+        pager.page = data.page;
+        pager.hasNext = data.hasNext;
+        s.items = data.items;
+        renderListing(s);
+        const count = s.items.length;
+        const suffix = data.page > 1 || data.hasNext ? ' on this page' : '';
+        tell(s, count ? `${count} matching file${count === 1 ? '' : 's'}${suffix}` : 'No matching files.');
+        return;
+      }
       s.path = data.path;
       breadcrumbs(s);
       updateSelection(s);
+      const isTagIndex = s.view === 'tags' && !s.tag;
       if (isTagIndex) renderTags(s, data.tags);
       else {
         s.items = s.save ? data.items.filter(item => item.type === 'directory') : data.items;
@@ -1055,6 +1201,8 @@
       if (valid(s) && s.seq === version) tell(s, e.message, true);
     } finally {
       if (valid(s) && s.seq === version) {
+        if (q && s.items) updatePager(s.search.pager);
+        s.body.inert = false;
         s.body.removeAttribute('aria-busy');
         s.listRequest = null;
         updateFolderControls(s);
@@ -1100,6 +1248,7 @@
       }
       s.body.append(folders);
     } else if (!items.length) {
+      if (s.search?.field.value.trim()) return;
       const folder = FOLDER_VIEWS.includes(s.view);
       s.body.append(el('p', s.save ? 'No subfolders.' : folder ? 'This folder is empty.' : 'No files to show.', 'sf-muted'));
     } else {
@@ -1301,6 +1450,13 @@
     return ranked.map(({row}) => row);
   }
 
+  /** Disambiguate recursive matches with the parent path in either layout. */
+  function appendResultPath(s, container, item) {
+    if (!s.search?.field.value.trim()) return;
+    const parent = item.path.slice(0, item.path.lastIndexOf('/')) || '/';
+    container.append(el('div', parent, 'sf-result-path'));
+  }
+
   /** Build a Files table with keyboard accessible sorting in the column headings. */
   function renderTable(s, items) {
     const table = el('table', undefined, 'sf-table');
@@ -1319,6 +1475,7 @@
         bindEntryDoubleClick(row, open);
       } else {
         name.append(el('span', item.name, 'sf-filename'));
+        appendResultPath(s, name, item);
         if (s.input) bindEntryDoubleClick(row, () => attachFile(s, item));
       }
       const actions = el('td', undefined, 'sf-actions');
@@ -1419,6 +1576,7 @@
         card.append(folder);
       } else {
         card.append(art, name);
+        appendResultPath(s, card, item);
       }
       const details = [size(item.size), humanDate(item.modified)].filter(Boolean);
       if (details.length) card.append(el('p', details.join(' · '), 'sf-gallery-details'));
@@ -1819,7 +1977,8 @@
     else if (!active.input && NARROW.matches && active.drawerOpen) {
       setSidebarOpen(active, false);
       active.drawer.focus();
-    } else close();
+    } else if (active.search && !active.search.bar.hidden) exitSearch(active);
+    else close();
   }, true);
   // Close the overlay when choosing a native SOGo module.
   document.addEventListener('click', e => {

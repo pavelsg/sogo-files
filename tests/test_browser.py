@@ -702,6 +702,8 @@ def test_received_attachment_adds_one_icon_only_control_and_cancels_without_down
     picker = page.get_by_role('dialog', name='Save to Nextcloud', exact=True)
     playwright.expect(picker.get_by_role('button', name='Documents', exact=True)).to_be_visible()
     playwright.expect(picker.get_by_text('root.txt', exact=True)).to_have_count(0)
+    playwright.expect(picker.get_by_role('button', name='Search files')).to_have_count(0)
+    playwright.expect(picker.get_by_role('searchbox')).to_have_count(0)
     assert picker.evaluate("dialog => dialog.matches(':modal')")
     page.keyboard.press('Escape')
     playwright.expect(picker).to_be_hidden()
@@ -1886,3 +1888,287 @@ def test_files_sidebar_can_be_toggled_on_mobile(sidebar_page):
     page.keyboard.press('Escape')
     playwright.expect(files).to_be_focused()
     playwright.expect(files).to_have_attribute('aria-expanded', 'false')
+
+
+def test_filename_search_scope_and_clear_restore_personal_folder(sidebar_page) -> None:
+    """Distinguish duplicate names, narrow to the open folder and restore its filtered view."""
+    page, queries = sidebar_page
+    searches = []
+    matches = ['/Documents/Archive/notes.txt', '/Team Space/notes.txt']
+
+    def serve_search(route: 'playwright.Route') -> None:
+        """Return the matching files under the requested subtree."""
+        query = parse_qs(urlsplit(route.request.url).query)
+        path = query['path'][0]
+        searches.append((query['q'][0], path))
+        items = [listing_item(name) for name in matches if name.startswith(path.rstrip('/') + '/')]
+        route.fulfill(json={'path': path, 'items': items, 'page': 1, 'hasNext': False})
+
+    page.route(BASE + '/SOGo/files-api/search?*', serve_search)
+    page.goto(BASE + '/')
+    page.get_by_role('button', name='Files', exact=True).click()
+    workspace = page.get_by_role('region', name='Nextcloud files')
+    personal = workspace.get_by_role('navigation', name='Files views').get_by_role(
+        'button', name='Personal files', exact=True,
+    )
+    playwright.expect(workspace.get_by_text('root.txt', exact=True)).to_be_visible()
+    personal.click()
+    table = workspace.get_by_role('table')
+    table.get_by_role('button', name='Documents', exact=True).click()
+    playwright.expect(table.get_by_text('personal.txt')).to_be_visible()
+    search = workspace.get_by_role('searchbox', name='Search files')
+    toggle = workspace.get_by_role('button', name='Search files')
+    playwright.expect(search).to_be_hidden()
+    toggle.click()
+    playwright.expect(search).to_be_focused()
+    playwright.expect(workspace.get_by_role('navigation', name='File path')).to_be_hidden()
+    search.press_sequentially('notes')
+    rows = table.get_by_role('row').filter(has_text='notes.txt')
+    playwright.expect(rows).to_have_count(2)
+    playwright.expect(rows.filter(has_text='/Team Space')).to_have_count(1)
+    workspace.get_by_role('combobox', name='Search scope').select_option('folder')
+    playwright.expect(rows).to_have_count(1)
+    playwright.expect(rows).to_contain_text('/Documents/Archive')
+    assert searches == [('notes', '/'), ('notes', '/Documents')]
+    playwright.expect(workspace.get_by_role('button', name='Upload files')).to_be_hidden()
+    playwright.expect(workspace.get_by_role('button', name='New folder')).to_be_hidden()
+    more = rows.get_by_role('button', name='More actions for notes.txt')
+    more.press('Enter')
+    menu = workspace.get_by_role('menu', name='Actions for notes.txt')
+    download = menu.get_by_role('menuitem', name='Download').get_attribute('href')
+    assert parse_qs(urlsplit(download).query)['path'] == [matches[0]]
+    menu.get_by_role('menuitem', name='Share link').click()
+    dialog = page.get_by_role('dialog', name='Share link', exact=True)
+    playwright.expect(dialog).to_be_visible()
+    page.keyboard.press('Escape')
+    playwright.expect(more).to_be_focused()
+    playwright.expect(search).to_have_value('notes')
+
+    workspace.get_by_role('button', name='Back to browsing').click()
+    playwright.expect(search).to_be_hidden()
+    playwright.expect(toggle).to_be_focused()
+    playwright.expect(table.get_by_text('personal.txt')).to_be_visible()
+    playwright.expect(personal).to_have_attribute('aria-current', 'page')
+    playwright.expect(workspace.get_by_role('button', name='Upload files')).to_be_enabled()
+    playwright.expect(workspace.get_by_role('button', name='New folder')).to_be_enabled()
+    assert queries[-1] == ('personal', '/Documents', None)
+
+
+@pytest.mark.parametrize('gallery', [False, True], ids=['list', 'gallery'])
+def test_attachment_picker_search_attaches_nested_result(sidebar_page, gallery: bool) -> None:
+    """Keep the original file path through query encoding, layout changes and attachment."""
+    page, _ = sidebar_page
+    path = '/Documents/proof & layout.png'
+    requests = []
+
+    def serve_result(route: 'playwright.Route') -> None:
+        """Record the query parameters for each stage of the picker workflow."""
+        url = urlsplit(route.request.url)
+        endpoint = url.path.rsplit('/', 1)[-1]
+        params = parse_qs(url.query)
+        requests.append((endpoint, params))
+        if endpoint == 'search':
+            route.fulfill(json={'path': '/', 'items': [listing_item(path)], 'page': 1, 'hasNext': False})
+        else:
+            route.fulfill(body=THUMBNAIL_PNG, content_type='image/png')
+
+    page.route(BASE + '/SOGo/files-api/thumbnail?*',
+               lambda route: route.fulfill(body=THUMBNAIL_PNG, content_type='image/png'))
+    for endpoint in ('search', 'attachment'):
+        page.route(f'{BASE}/SOGo/files-api/{endpoint}?*', serve_result)
+    page.goto(BASE + '/Mail')
+    draft = page.locator('#mailEditor')
+    draft.evaluate("(draft) => draft.style.display = 'block'")
+    draft.get_by_role('button', name='Attach from Files').click()
+    picker = draft.get_by_role('dialog', name='Attach from Nextcloud')
+    toggle = picker.get_by_role('button', name='Search files')
+    search = picker.get_by_role('searchbox', name='Search files')
+    playwright.expect(search).to_be_hidden()
+    toggle.click()
+    playwright.expect(search).to_be_focused()
+    search.press('Escape')
+    playwright.expect(toggle).to_be_focused()
+    toggle.press('Enter')
+    search.fill('proof & layout')
+    row = picker.get_by_role('row').filter(has_text='proof & layout.png')
+    playwright.expect(row).to_contain_text('/Documents')
+    if gallery:
+        picker.get_by_role('button', name='Gallery view').click()
+        cards = picker.get_by_role('list', name='Files gallery')
+        card = cards.get_by_role('listitem').filter(has_text='proof & layout.png')
+        playwright.expect(card.get_by_text('/Documents', exact=True)).to_be_visible()
+        card.get_by_role('button', name='Attach', exact=True).click()
+    else:
+        row.get_by_role('button', name='More actions for proof & layout.png').click()
+        picker.get_by_role('menuitem', name='Attach', exact=True).click()
+    playwright.expect(draft.locator('#attached > div')).to_have_text(f'proof & layout.png:{len(THUMBNAIL_PNG)}')
+    playwright.expect(picker).to_have_count(0)
+    assert requests == [
+        ('search', {'q': ['proof & layout'], 'path': ['/']}),
+        ('attachment', {'path': [path]}),
+    ]
+
+
+@pytest.mark.parametrize('clear', [False, True], ids=['new-query', 'clear'])
+def test_obsolete_search_cannot_replace_current_listing(sidebar_page, clear: bool) -> None:
+    """Ignore late search responses even when the transport disregards cancellation."""
+    page, _ = sidebar_page
+    page.add_init_script("""(() => {
+      const request = window.fetch;
+      window.fetch = (url, options) => {
+        const target = new URL(url, location.href);
+        if (target.pathname.endsWith('/search') && target.searchParams.get('q') === 'slow') {
+          window.slowSearchSignal = options.signal;
+          document.body.dataset.slowSearch = 'started';
+          return new Promise(resolve => {
+            window.finishSlowSearch = () => resolve(Response.json({path: '/', items: [], page: 1, hasNext: false}));
+          });
+        }
+        return request(url, options);
+      };
+    })();""")
+    page.route(BASE + '/SOGo/files-api/search?*',
+               lambda route: route.fulfill(json={
+                   'path': '/', 'items': [listing_item('/current.txt')], 'page': 1, 'hasNext': False,
+               }))
+    page.goto(BASE + '/')
+    page.get_by_role('button', name='Files', exact=True).click()
+    table = page.get_by_role('table')
+    playwright.expect(table.get_by_text('root.txt')).to_be_visible()
+    search = page.get_by_role('searchbox', name='Search files')
+    page.get_by_role('button', name='Search files', exact=True).click()
+    search.fill('slow')
+    playwright.expect(page.locator('body')).to_have_attribute('data-slow-search', 'started')
+    if clear:
+        search.press('Escape')
+        playwright.expect(search).to_be_hidden()
+    else:
+        search.fill('current')
+    expected = table.get_by_text('root.txt' if clear else 'current.txt')
+    playwright.expect(expected).to_be_visible()
+    assert page.evaluate('window.slowSearchSignal.aborted')
+    page.evaluate("""async () => {
+      window.finishSlowSearch();
+      await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    }""")
+    playwright.expect(expected).to_be_visible()
+
+
+@pytest.mark.parametrize('picker', [False, True], ids=['workspace-list', 'picker-gallery'])
+def test_search_pagination_preserves_layout_and_resets_on_filter_change(sidebar_page, picker: bool) -> None:
+    """Page through results without changing layout or carrying an offset into a new search."""
+    page, _ = sidebar_page
+    searches = []
+
+    def serve_page(route: 'playwright.Route') -> None:
+        """Return 51 matches globally and a single match after narrowing the search."""
+        params = parse_qs(urlsplit(route.request.url).query)
+        query = params['q'][0]
+        path = params['path'][0]
+        number = int(params.get('page', ['1'])[0])
+        searches.append((query, path, number))
+        if path == '/Documents':
+            files = ['/Documents/report-local.txt']
+        elif query == 'report-final':
+            files = ['/Team Space/report-final.txt']
+        else:
+            files = [f'/Team Space/report-{index:02}.txt' for index in range(1, 52)]
+        end = number * 50
+        route.fulfill(json={
+            'path': path, 'page': number, 'hasNext': end < len(files),
+            'items': [listing_item(name) for name in files[end - 50:end]],
+        })
+
+    page.route(BASE + '/SOGo/files-api/search?*', serve_page)
+    page.route(BASE + '/SOGo/files-api/thumbnail?*',
+               lambda route: route.fulfill(body=THUMBNAIL_PNG, content_type='image/png'))
+    page.goto(BASE + '/Mail')
+    if picker:
+        draft = page.locator('#mailEditor')
+        draft.evaluate("(draft) => draft.style.display = 'block'")
+        draft.get_by_role('button', name='Attach from Files').click()
+        files = draft.get_by_role('dialog', name='Attach from Nextcloud')
+    else:
+        page.get_by_role('button', name='Files', exact=True).click()
+        files = page.get_by_role('region', name='Nextcloud files')
+    files.get_by_role('button', name='Documents', exact=True).click()
+    playwright.expect(files.get_by_text('notes.txt', exact=True)).to_be_visible()
+    files.get_by_role('button', name='Search files', exact=True).click()
+    search = files.get_by_role('searchbox', name='Search files')
+    previous = files.get_by_role('button', name='Previous page', exact=True)
+    following = files.get_by_role('button', name='Next page', exact=True)
+    search.fill('report')
+    playwright.expect(files.get_by_text('report-01.txt', exact=True)).to_be_visible()
+    if picker:
+        files.get_by_role('button', name='Gallery view').click()
+        listing = files.get_by_role('list', name='Files gallery')
+    else:
+        listing = files.get_by_role('table')
+    first = listing.get_by_text('report-01.txt', exact=True)
+    last = listing.get_by_text('report-51.txt', exact=True)
+    playwright.expect(first).to_be_visible()
+    playwright.expect(listing.get_by_text('report-50.txt', exact=True)).to_have_count(1)
+    playwright.expect(last).to_have_count(0)
+    playwright.expect(files.get_by_text('Page 1', exact=True)).to_be_visible()
+    playwright.expect(previous).to_be_disabled()
+    following.click()
+    playwright.expect(last).to_be_visible()
+    playwright.expect(first).to_have_count(0)
+    playwright.expect(files.get_by_text('Page 2', exact=True)).to_be_visible()
+    playwright.expect(following).to_be_disabled()
+    previous.click()
+    playwright.expect(first).to_be_visible()
+    playwright.expect(previous).to_be_disabled()
+    following.click()
+    playwright.expect(last).to_be_visible()
+    if picker:
+        search.fill('report-final')
+        expected = 'report-final.txt'
+        final_request = ('report-final', '/', 1)
+    else:
+        files.get_by_role('combobox', name='Search scope').select_option('folder')
+        expected = 'report-local.txt'
+        final_request = ('report', '/Documents', 1)
+    playwright.expect(listing.get_by_text(expected, exact=True)).to_be_visible()
+    playwright.expect(previous).to_be_hidden()
+    playwright.expect(following).to_be_hidden()
+    assert searches == [('report', '/', 1), ('report', '/', 2)] * 2 + [final_request]
+
+
+def test_search_pagination_can_retry_a_failed_request(sidebar_page) -> None:
+    """Keep the original results and page controls available when fetching the next page fails."""
+    page, _ = sidebar_page
+    requested = []
+
+    def fail_second_page_once(route: 'playwright.Route') -> None:
+        """Simulate a temporary upstream failure between two successful pages."""
+        number = int(parse_qs(urlsplit(route.request.url).query).get('page', ['1'])[0])
+        requested.append(number)
+        if requested == [1, 2]:
+            route.fulfill(status=503, json={'detail': 'Search temporarily unavailable'})
+            return
+        names = range(1, 51) if number == 1 else [51]
+        route.fulfill(json={
+            'path': '/', 'items': [listing_item(f'/note-{i}.txt') for i in names],
+            'page': number, 'hasNext': number == 1,
+        })
+
+    page.route(BASE + '/SOGo/files-api/search?*', fail_second_page_once)
+    page.goto(BASE + '/Mail')
+    page.get_by_role('button', name='Files', exact=True).click()
+    files = page.get_by_role('region', name='Nextcloud files')
+    files.get_by_role('button', name='Search files', exact=True).click()
+    files.get_by_role('searchbox', name='Search files').fill('note')
+    following = files.get_by_role('button', name='Next page', exact=True)
+    first = files.get_by_text('note-1.txt', exact=True)
+    playwright.expect(first).to_be_visible()
+    following.click()
+    playwright.expect(files.get_by_text('Search temporarily unavailable')).to_be_visible()
+    playwright.expect(first).to_be_visible()
+    playwright.expect(files.get_by_text('Page 1', exact=True)).to_be_visible()
+    playwright.expect(files.get_by_role('button', name='Previous page')).to_be_disabled()
+    following.click()
+    playwright.expect(files.get_by_text('note-51.txt', exact=True)).to_be_visible()
+    playwright.expect(first).to_have_count(0)
+    playwright.expect(following).to_be_disabled()
+    assert requested == [1, 2, 2]
